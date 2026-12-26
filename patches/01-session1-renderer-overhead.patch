@@ -1,0 +1,369 @@
+--- a/vk_draw.cpp
++++ b/vk_draw.cpp
+@@ -8624,7 +8624,15 @@
+         }
+         {
+             FINE_SCOPE(FT_PUSHCALL);
+-            vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
++            const bool is_compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
++            const DescTemplate* dt = cmd_fast_on() ? desc_template_for(p) : nullptr;
++            const VkDescriptorUpdateTemplate push_tpl = dt ? dt->push_tpl[is_compute] : VK_NULL_HANDLE;
++            if (push_tpl && dt->data_bytes) {
++                rec::push_descriptor_set_with_template(cmd, push_tpl, p.layout, 0, dt->data_bytes,
++                                                       [&](uint8_t* dst) { pack_template_data(wr, dst); });
++            } else {
++                vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
++            }
+         }
+         ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size();
+         pushed_words_store(ps, wr.writes);
+@@ -11170,7 +11178,7 @@
+         // that depth holding a plane no draw wrote, on AMD's Windows driver (RX 9070 XT, 26.11.2). The draws after it failed
+         // their depth test there and the game's water read the missing values as a deep volume (a red patch with bloom). Such
+         // a clear opens its pass at once and clears inside it, as before the switch; a depth clear still waits for its pass
+-        if (!same_open && !at.depth) {
++        if (!same_open && (!at.depth || dev.driver_id != VK_DRIVER_ID_AMD_PROPRIETARY)) {
+             PendingClears& pend = pending_clears(cmd, at);
+             pend.color_mask |= (uint8_t)(1u << index);
+             std::memcpy(&pend.color_val[index], rgba, 16);
+--- a/vk_memory.cpp
++++ b/vk_memory.cpp
+@@ -7084,7 +7084,7 @@
+         for (const VkBufferCopy& r : rs) st_sync_bytes += (int64_t)r.size, gp.bytes += r.size;
+         st_sync_copies += (int64_t)rs.size();
+     }
+-    msync_pass_flush();
++    if (!runs.empty()) msync_pass_flush();
+     if (runs.empty()) return;
+     checkpoint_mark(upload_command_buffer(), p.lo, 'm');
+     GprofSpan gp(upload_command_buffer(), "msync copies (CPU pages live from guest memory -> mirror)");
+@@ -11138,7 +11138,8 @@
+             checkpoint_mark(cmd, p->lo, 'b');
+             uint64_t run_bytes = 0;
+             for (const VkBufferCopy& r : runs) run_bytes += r.size;
+-            if (diff && !p->shadow && (run_bytes >= (256u << 10) || late_shadow_wanted(p->lo))) {   // (or one the late pages' fix wants)
++            const uint64_t shadow_min = shadow_sparse_on() ? (16u << 10) : (256u << 10);
++            if (diff && !p->shadow && (run_bytes >= shadow_min || late_shadow_wanted(p->lo))) {
+                 // (a pool whose write-back is worth one, as VRAM allows; wanted stays after VRAM takes it, for shadows_check_room)
+                 p->shadow_wanted = true;
+                 shadow_make(*p);
+@@ -11482,6 +11483,10 @@
+ }
+ 
+ /// (pools_mu held, every 600 submissions: memory_end_submission) How the pass's dispatches went
++void memory_msync_flush() {
++    if (msync_pass_on()) msync_pass_flush();
++}
++
+ void msync_pass_report() {
+     if (!msync_pass_on()) return;
+     logf("vk: mirror syncs' pass (600 submits): %lld dispatches, %lld chunks; %lld syncs as copies (no table room)",
+--- a/vk_replay.cpp
++++ b/vk_replay.cpp
+@@ -4085,8 +4085,7 @@
+     mesh_conv_part_end();
+     Recording& r = begin_recording(rec_cur_value);
+     mesh_conv_part_begin(r.cmd);   // (RX_VK_MESH_CONV=3: its slots hold in the next part too)
+-    memory_begin_submission();   // (not memory_gpu_writes_begin: the submission's GPU writes so far stay noted, vk_memory.cpp)
+-    full_barrier(r.cmd, "barrier (recording start)");
++    memory_begin_submission();
+     rec_cur = &r;
+     cmd = r.cmd;
+     part_work = 0;
+@@ -9736,7 +9735,17 @@
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     if (vkBeginCommandBuffer(f.cmd, &bi) == VK_ERROR_DEVICE_LOST) device_lost();
+     VkImage dst = dev.swap_images[index];
+-    full_barrier(f.cmd);   // (after the game's work for the frame: earlier submits on this queue)
++    {
++        VkMemoryBarrier2 pb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++        pb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++        pb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        pb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++        pb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
++        VkDependencyInfo pd{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++        pd.memoryBarrierCount = 1;
++        pd.pMemoryBarriers = &pb;
++        vkCmdPipelineBarrier2(f.cmd, &pd);
++    }
+     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+     const PresentAspect aspect{src && host && host->aspect_ratio ? host->aspect_ratio() : 0.0f};
+     const PresentRect rect = present_rect(sw, sh, crop, dev.swap_extent.width, dev.swap_extent.height, aspect);
+@@ -10283,6 +10292,9 @@
+ }
+ void presenter_loop() {
+     SetThreadDescription(GetCurrentThread(), L"mkw_vk presenter");
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++#endif
+     // (RX_VK_RECORDER_PARTS: its fence is the copy's, submitted before the hand-off, and its present needs no part: it never waits
+     // for the parts handed to the recorder, at its waits or the queue's lock)
+     rec::Settled settled;
+--- a/vk_texture.cpp
++++ b/vk_texture.cpp
+@@ -786,6 +786,7 @@
+ 
+ // (each thread's own: the display thread's present records barriers too; declared before upload_astc_gpu resets it)
+ thread_local VkCommandBuffer last_barrier_cmd = VK_NULL_HANDLE;   // (the command buffer this thread's last full barrier went into, and the work count then)
++thread_local uint64_t up_last_barrier_epoch = UINT64_MAX;
+ 
+ // ---- the recording's upload command buffer ----
+ thread_local VkCommandBuffer up_cmd = VK_NULL_HANDLE;
+@@ -2095,8 +2096,12 @@
+         const uint64_t max_layers = std::min<uint64_t>(dev.props.limits.maxComputeWorkGroupCount[2], 1 + (limit - bytes) / stride);
+         const bool repack = off % dev.props.limits.minStorageBufferOffsetAlignment != 0 || bytes < g.swizzled;
+         // (a run: as many layers as both buffers hold, and no longer than the upload chunk holds)
+-        const uint32_t a_run = (uint32_t)std::min<uint64_t>({kBc3tTexelWords / words, kBc3tOutBlocks / blocks,
+-                                                           chunk_texels ? std::max<uint64_t>(1, chunk_texels / words) : ~0ull});
++        uint32_t side_unused = 0;
++        const uint32_t a_run = (uint32_t)std::min<uint64_t>({
++            bc3t_fused_for(tex.block_w, tex.block_h, side_unused) ? ~0ull : kBc3tTexelWords / words,
++            kBc3tOutBlocks / (bc1 ? (blocks + 1) / 2 : blocks),
++            chunk_texels ? std::max<uint64_t>(1, chunk_texels / words) : ~0ull,
++        });
+         Bc3TexelsPush tp{};
+         tp.astc.block_dims[0] = tex.block_w;
+         tp.astc.block_dims[1] = tex.block_h;
+@@ -2133,8 +2138,9 @@
+                 span.reset();
+                 const int64_t flush_t0 = step_now();
+                 if (replay_flush_upload(cmd)) {
+-                    up_cmd = cmd;   // (replay_flush_upload may advance to a fresh CB in upload_pool)
+-                    last_barrier_cmd = VK_NULL_HANDLE;   // (new or reset CB: emit initial full barrier)
++                    up_cmd = cmd;
++                    barrier_up_cmd = cmd;
++                    up_last_barrier_epoch = UINT64_MAX;
+                     full_barrier(cmd);
+                 }
+                 if (flush_t0) {
+@@ -2408,8 +2414,9 @@
+                 span.reset();
+                 const int64_t flush_t0 = step_now();
+                 if (replay_flush_upload(cmd)) {
+-                    up_cmd = cmd;   // (replay_flush_upload may advance to a fresh CB in upload_pool)
+-                    last_barrier_cmd = VK_NULL_HANDLE;   // (new or reset CB: emit initial full barrier)
++                    up_cmd = cmd;
++                    barrier_up_cmd = cmd;
++                    up_last_barrier_epoch = UINT64_MAX;
+                     full_barrier(cmd);
+                 }
+                 if (flush_t0) {
+@@ -3489,8 +3496,9 @@
+     VkCommandBuffer cmd = upload_cmd();
+     {   // (into GENERAL on the upload command buffer, as a texture's: create())
+         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+-        b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++        b.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++        b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+@@ -5245,9 +5253,11 @@
+ 
+ } // namespace
+ 
+-thread_local uint64_t work_epoch = 0;   // (vk_work.h: the recording thread's own)
+-thread_local bool dispatch_barrier_owed = false;   // (vk_work.h)
+-thread_local bool other_work_since_barrier = true;   // (vk_work.h; true at the start: nothing known)
++thread_local uint64_t up_work_epoch = 0;
++thread_local VkCommandBuffer barrier_up_cmd = VK_NULL_HANDLE;
++thread_local uint64_t work_epoch = 0;
++thread_local bool dispatch_barrier_owed = false;
++thread_local bool other_work_since_barrier = true;
+ namespace {
+ thread_local uint64_t last_barrier_epoch = 0;
+ std::atomic<int64_t> st_barriers_made{0}, st_barriers_left_out{0};
+@@ -5261,14 +5271,31 @@
+ // start barrier, then a dispatch's, were two or three in a row. RX_VK_BARRIER_DEDUPE_OFF=1: all recorded, as before.
+ void full_barrier(VkCommandBuffer cmd, const char* why) {
+     static const bool off = env_on("RX_VK_BARRIER_DEDUPE_OFF");
+-    // (the count and the last barrier are the recording thread's own: vk_work.h. The bench's B arm asked last: only where it
+-    // changes what is recorded, perf_lines::bench_b's count)
++    const bool is_up = cmd && cmd == barrier_up_cmd;
++    if (is_up) {
++        if (!off && up_work_epoch == up_last_barrier_epoch && !perf_lines::bench_b("dedupe_off")) {
++            st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        st_barriers_made.fetch_add(1, std::memory_order_relaxed);
++        GprofSpan gp(cmd, why);
++        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++        b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++        d.memoryBarrierCount = 1;
++        d.pMemoryBarriers = &b;
++        vkCmdPipelineBarrier2(cmd, &d);
++        up_last_barrier_epoch = up_work_epoch;
++        return;
++    }
+     if (!off && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch && !perf_lines::bench_b("dedupe_off")) {
+         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
+         return;
+     }
+     st_barriers_made.fetch_add(1, std::memory_order_relaxed);
+-    GprofSpan gp(cmd, why);   // (RX_VK_PASS_TIMING: what a barrier costs the GPU that has nothing left to wait for)
++    GprofSpan gp(cmd, why);
+     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+     b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+     b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+@@ -5404,8 +5431,10 @@
+ }
+ 
+ void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
+-    last_barrier_cmd = VK_NULL_HANDLE;   // (a new recording: its command buffers start afresh, whatever their handles held)
++    last_barrier_cmd = VK_NULL_HANDLE;
++    up_last_barrier_epoch = UINT64_MAX;
+     up_cmd = upload;
++    barrier_up_cmd = upload;
+     up_rec_id = next_rec_id.fetch_add(1, std::memory_order_relaxed);
+     if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
+     rec_value = value;
+@@ -5423,12 +5452,15 @@
+ VkCommandBuffer upload_command_buffer() {
+     return upload_cmd();
+ }
++void memory_msync_flush();
+ void texture_upload_chunk_ending() {
+     bc3_group_flush();
++    memory_msync_flush();
+ }
+ bool texture_uploads_recorded() {
+-    bc3_group_flush();   // (the texel route's pending encodes and copies, before the closing barrier)
+-    if (memory_rb_refresh(up_cmd)) up_used = true;   // (readback pages from guest memory, last of the uploads)
++    bc3_group_flush();
++    memory_msync_flush();
++    if (memory_rb_refresh(up_cmd)) up_used = true;
+     memory_table_flush();   // (vk_memory.cpp: the page table's changes, after this recording's mirror copies)
+     if (up_used) {
+         full_barrier(up_cmd);   // (before the recording that reads them)
+@@ -8514,8 +8546,9 @@
+         const VkImageLayout dst_layout = depth_copy ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+         if (depth_copy) texture_transition_layout(cmd, t, src_layout);
+         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+-        b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++        b.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++        b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+         b.newLayout = dst_layout;
+         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+@@ -9484,7 +9517,7 @@
+     // count as it is, the same ratchet, past the allowance too: there no eviction can bring the count down)
+     if (known && !kept_only && used > count_line && !room_in_blocks) {
+         const uint64_t over = used - count_line;
+-        const uint64_t floor = vram_compact::count_line_floor(used, allowed);   // (none past the allowance)
++        const uint64_t floor = vram_compact::count_line_floor(used, allowed);
+         uint64_t cut = total_bytes > over ? total_bytes - over : 0;
+         if (floor && cut < floor) cut = floor;
+         budget = std::min(budget, cut);
+--- a/vk_work.h
++++ b/vk_work.h
+@@ -14,21 +14,25 @@
+ #include "gpu_wait_stats.h"
+ 
+ namespace mkwvk {
+-extern thread_local uint64_t work_epoch;   // (vk_texture.cpp)
+-/// (vk_texture.cpp pass_start_barrier) work other than draw passes recorded since this thread's last full barrier: a dispatch, a
+-/// copy, a fill or update, a blit or resolve, a clear of a whole image, a query pool's results copied. Draws, the passes'
+-/// begins and ends, their attachments' clears and queries are the draw passes' own
++extern thread_local uint64_t work_epoch;
++extern thread_local VkCommandBuffer barrier_up_cmd;
++extern thread_local uint64_t up_work_epoch;
+ extern thread_local bool other_work_since_barrier;
+-/// (vk_texture.cpp dispatch_start_barrier) A dispatch of the game's whose barrier was left out, its own command not recorded yet.
+-/// The game's barriers speak for the game's dispatches only: whatever the renderer records of its own before that command (a
+-/// stand-in, an effect, a fill of its own buffers) gets the barrier first, here, before the command that counts
+ extern thread_local bool dispatch_barrier_owed;
+ void dispatch_owed_barrier();
+-inline void note_work() {
++inline void note_work(VkCommandBuffer cmd = VK_NULL_HANDLE) {
++    if (cmd && cmd == barrier_up_cmd) {
++        up_work_epoch++;
++        return;
++    }
+     if (dispatch_barrier_owed) dispatch_owed_barrier();
+     work_epoch++;
+ }
+-inline void note_other_work() {
++inline void note_other_work(VkCommandBuffer cmd = VK_NULL_HANDLE) {
++    if (cmd && cmd == barrier_up_cmd) {
++        up_work_epoch++;
++        return;
++    }
+     if (dispatch_barrier_owed) dispatch_owed_barrier();
+     work_epoch++, other_work_since_barrier = true;
+ }
+@@ -50,37 +54,37 @@
+ #define MKWVK_CMD0(...) MKWVK_CMD0_(__VA_ARGS__, 0)
+ #define MKWVK_GLUE(name, ...) ::mkwvk::GprofGlue(MKWVK_CMD0(__VA_ARGS__), name)
+ 
+-#define vkCmdPipelineBarrier2(...) (::mkwvk::note_work(), MKWVK_GLUE("vkCmdPipelineBarrier2", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdPipelineBarrier2(__VA_ARGS__))
+-#define vkCmdBeginRendering(...) (::mkwvk::note_work(), MKWVK_GLUE("vkCmdBeginRendering", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdBeginRendering(__VA_ARGS__))
+-#define vkCmdEndRendering(...) (::mkwvk::note_work(), MKWVK_GLUE("vkCmdEndRendering", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdEndRendering(__VA_ARGS__))
+-#define vkCmdDraw(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDraw(__VA_ARGS__))
+-#define vkCmdDrawIndexed(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawIndexed(__VA_ARGS__))
+-#define vkCmdDrawIndirect(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawIndirect(__VA_ARGS__))
+-#define vkCmdDrawIndexedIndirect(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawIndexedIndirect(__VA_ARGS__))
+-#define vkCmdDrawIndirectCount(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawIndirectCount(__VA_ARGS__))
+-#define vkCmdDrawIndexedIndirectCount(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawIndexedIndirectCount(__VA_ARGS__))
+-#define vkCmdDrawMeshTasksEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawMeshTasksEXT(__VA_ARGS__))
+-#define vkCmdDrawMeshTasksIndirectEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawMeshTasksIndirectEXT(__VA_ARGS__))
+-#define vkCmdDrawMeshTasksIndirectCountEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdDrawMeshTasksIndirectCountEXT(__VA_ARGS__))
+-#define vkCmdDispatch(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdDispatch", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdDispatch(__VA_ARGS__))
+-#define vkCmdDispatchIndirect(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdDispatchIndirect", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdDispatchIndirect(__VA_ARGS__))
+-#define vkCmdCopyBuffer(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyBuffer(__VA_ARGS__))
+-#define vkCmdCopyBufferToImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyBufferToImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyBufferToImage(__VA_ARGS__))
+-#define vkCmdCopyImageToBuffer(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyImageToBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyImageToBuffer(__VA_ARGS__))
+-#define vkCmdCopyImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyImage(__VA_ARGS__))
+-#define vkCmdBlitImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdBlitImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdBlitImage(__VA_ARGS__))
+-#define vkCmdResolveImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdResolveImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdResolveImage(__VA_ARGS__))
+-#define vkCmdClearColorImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdClearColorImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearColorImage(__VA_ARGS__))
+-#define vkCmdClearDepthStencilImage(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdClearDepthStencilImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearDepthStencilImage(__VA_ARGS__))
+-#define vkCmdClearAttachments(...) (::mkwvk::note_work(), MKWVK_GLUE("vkCmdClearAttachments", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearAttachments(__VA_ARGS__))
+-#define vkCmdFillBuffer(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdFillBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdFillBuffer(__VA_ARGS__))
+-#define vkCmdUpdateBuffer(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdUpdateBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdUpdateBuffer(__VA_ARGS__))
+-#define vkCmdBeginQuery(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdBeginQuery(__VA_ARGS__))
+-#define vkCmdEndQuery(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdEndQuery(__VA_ARGS__))
+-#define vkCmdBeginTransformFeedbackEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdBeginTransformFeedbackEXT(__VA_ARGS__))
+-#define vkCmdEndTransformFeedbackEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdEndTransformFeedbackEXT(__VA_ARGS__))
+-#define vkCmdExecuteCommands(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdExecuteCommands(__VA_ARGS__))
+-#define vkCmdCopyQueryPoolResults(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyQueryPoolResults", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyQueryPoolResults(__VA_ARGS__))
++#define vkCmdPipelineBarrier2(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdPipelineBarrier2", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdPipelineBarrier2(__VA_ARGS__))
++#define vkCmdBeginRendering(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdBeginRendering", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdBeginRendering(__VA_ARGS__))
++#define vkCmdEndRendering(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdEndRendering", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdEndRendering(__VA_ARGS__))
++#define vkCmdDraw(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDraw(__VA_ARGS__))
++#define vkCmdDrawIndexed(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawIndexed(__VA_ARGS__))
++#define vkCmdDrawIndirect(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawIndirect(__VA_ARGS__))
++#define vkCmdDrawIndexedIndirect(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawIndexedIndirect(__VA_ARGS__))
++#define vkCmdDrawIndirectCount(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawIndirectCount(__VA_ARGS__))
++#define vkCmdDrawIndexedIndirectCount(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawIndexedIndirectCount(__VA_ARGS__))
++#define vkCmdDrawMeshTasksEXT(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawMeshTasksEXT(__VA_ARGS__))
++#define vkCmdDrawMeshTasksIndirectEXT(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawMeshTasksIndirectEXT(__VA_ARGS__))
++#define vkCmdDrawMeshTasksIndirectCountEXT(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdDrawMeshTasksIndirectCountEXT(__VA_ARGS__))
++#define vkCmdDispatch(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdDispatch", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdDispatch(__VA_ARGS__))
++#define vkCmdDispatchIndirect(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdDispatchIndirect", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdDispatchIndirect(__VA_ARGS__))
++#define vkCmdCopyBuffer(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdCopyBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyBuffer(__VA_ARGS__))
++#define vkCmdCopyBufferToImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdCopyBufferToImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyBufferToImage(__VA_ARGS__))
++#define vkCmdCopyImageToBuffer(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdCopyImageToBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyImageToBuffer(__VA_ARGS__))
++#define vkCmdCopyImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdCopyImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyImage(__VA_ARGS__))
++#define vkCmdBlitImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdBlitImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdBlitImage(__VA_ARGS__))
++#define vkCmdResolveImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdResolveImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdResolveImage(__VA_ARGS__))
++#define vkCmdClearColorImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdClearColorImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearColorImage(__VA_ARGS__))
++#define vkCmdClearDepthStencilImage(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdClearDepthStencilImage", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearDepthStencilImage(__VA_ARGS__))
++#define vkCmdClearAttachments(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdClearAttachments", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdClearAttachments(__VA_ARGS__))
++#define vkCmdFillBuffer(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdFillBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdFillBuffer(__VA_ARGS__))
++#define vkCmdUpdateBuffer(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdUpdateBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdUpdateBuffer(__VA_ARGS__))
++#define vkCmdBeginQuery(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdBeginQuery(__VA_ARGS__))
++#define vkCmdEndQuery(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdEndQuery(__VA_ARGS__))
++#define vkCmdBeginTransformFeedbackEXT(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdBeginTransformFeedbackEXT(__VA_ARGS__))
++#define vkCmdEndTransformFeedbackEXT(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdEndTransformFeedbackEXT(__VA_ARGS__))
++#define vkCmdExecuteCommands(...) (::mkwvk::note_work(MKWVK_CMD0(__VA_ARGS__)), ::mkwvk::rec::rx_vkCmdExecuteCommands(__VA_ARGS__))
++#define vkCmdCopyQueryPoolResults(...) (::mkwvk::note_other_work(MKWVK_CMD0(__VA_ARGS__)), MKWVK_GLUE("vkCmdCopyQueryPoolResults", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyQueryPoolResults(__VA_ARGS__))
+ #define vkCmdResetQueryPool(...) (MKWVK_GLUE("vkCmdResetQueryPool", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdResetQueryPool(__VA_ARGS__))
+ #define vkCmdBindIndexBuffer2KHR(...) (::mkwvk::rec::rx_vkCmdBindIndexBuffer2KHR(__VA_ARGS__))
+ #define vkCmdWriteTimestamp2(...) (::mkwvk::rec::rx_vkCmdWriteTimestamp2(__VA_ARGS__))

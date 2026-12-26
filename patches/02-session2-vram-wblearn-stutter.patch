@@ -1,0 +1,367 @@
+diff --git a/vk_memory.cpp b/vk_memory.cpp
+index 8cb2b55..9f4331a 100644
+--- a/vk_memory.cpp
++++ b/vk_memory.cpp
+@@ -7143,9 +7143,8 @@ void memory_note_cpu_access(uint64_t guest, uint64_t size, bool write) {
+     bool stale;
+     {
+         std::lock_guard lk(wb_learn_mu);
+-        // (only in a large binding followed: the CPU's other reads and writes, all over memory, would only fill the table)
+         if (!wb_table.followed(guest, guest + size)) return;
+-        stale = wb_table.read(guest, guest + size);
++        stale = wb_table.read_and_promote(guest, guest + size, write, 0);
+         if (stale) st_wb_stale++;
+     }
+     static std::atomic<int> told{0};
+@@ -7153,6 +7152,13 @@ void memory_note_cpu_access(uint64_t guest, uint64_t size, bool write) {
+         logf("vk: the CPU %s %#llx +%#llx, in a binding whose write-back was left out: written back from now on (RX_VK_WB_MAX_KB=0: "
+              "every one)", write ? "wrote" : "read", (unsigned long long)guest, (unsigned long long)size);
+ }
++void wb_mark_followed(uint64_t lo, uint64_t hi) {
++    if (!wb_cap() || hi <= lo || hi - lo <= wb_cap()) return;
++    std::lock_guard lk(wb_learn_mu);
++    if (hi <= (kPages << kPageShift))
++        wb_followed_ever.mark(lo >> kPageShift, (hi - 1) >> kPageShift);
++    wb_table.mark_followed(lo, hi, wb_cap(), mirror_epoch);
++}
+ void memory_note_cpu_read(uint64_t guest, uint64_t size) { memory_note_cpu_access(guest, size, false); }
+ bool memory_wb_followed(uint64_t lo, uint64_t hi) {
+     if (!wb_cap()) return false;
+@@ -7910,9 +7916,6 @@ BufferRef gpu_buffer_bind_imported(uint64_t gpu, uint64_t size, uint64_t* to_end
+ }
+ 
+ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_copy) {
+-    if (written) texture_gpu_wrote(gpu, size);
+-    // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
+-    // two translations are for the virtual pools above)
+     uint64_t guest = gpu;
+     if (gpu >= (1ull << 40)) {
+         uint64_t avail = 0;
+@@ -7990,7 +7993,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_co
+     pool_note_heat(p, size);   // (longshot: mirrors_by_heat)
+     const uint64_t off = guest - p->lo;
+     if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED) {
+-        if (written) note_direct_write(*p, off, size);
++        if (written) { texture_gpu_wrote(gpu, size); note_direct_write(*p, off, size); }
+         if (mirror_on()) { auto& e = direct_by_pool[p->lo]; e.first++, e.second = mirror_upload ? (int)p->mstate : 9; direct_bytes_by_pool[p->lo] += size; }
+         // (longshot) written by the GPU in guest memory itself, past the mirror (bound outside a recording's uploads): the
+         // write-back diff's shadow no longer knows those pages, and reads them again at its next write-back, after this write
+@@ -8019,7 +8022,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_co
+         auto& e = direct_by_pool[p->lo];
+         e.first++, e.second = (int)p->mstate;
+         direct_bytes_by_pool[p->lo] += size;
+-        if (written) note_direct_write(*p, off, size);
++        if (written) { texture_gpu_wrote(gpu, size); note_direct_write(*p, off, size); }
+         note_in_place_read();
+         return remember({p->buffer, off, size, 0});
+     }
+@@ -8042,25 +8045,28 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_co
+         auto& e = direct_by_pool[p->lo];
+         e.first++, e.second = 10;   // (state 10 in the log: a sparse mirror's block with no memory yet)
+         direct_bytes_by_pool[p->lo] += size;
+-        if (written) note_direct_write(*p, off, size), shadow_forget(*p, off, std::min(size, p->hi - p->lo - off));
++        if (written) { texture_gpu_wrote(gpu, size); note_direct_write(*p, off, size), shadow_forget(*p, off, std::min(size, p->hi - p->lo - off)); }
+         note_in_place_read();
+         st_sparse_in_place++;
+         return remember({p->buffer, off, size, 0});
+     }
+-    sparse_touch(*p, off, size);   // (its mirror's blocks are in use: all with memory, or those without past every game pool)
++    sparse_touch(*p, off, size);
++    const uint64_t wlo_pre = p->lo + off, whi_pre = p->lo + std::min(off + size, p->hi - p->lo);
++    if (written && whi_pre > wlo_pre && (whi_pre - wlo_pre) > wb_cap()) wb_mark_followed(wlo_pre, whi_pre);
+     if (p->synced_epoch != mirror_epoch) mirror_sync(*p);
+     if (written) {
+-        p->gpu_written = true;   // (its mirror kept: mirrors_give_back)
+-        // (longshot) a binding over RX_VK_WB_MAX_KB (1024 when unset; 0 turns it off) that the CPU has not read through its
+-        // probation queues no write-back: the game writes tens of MB of culling lists and per-frame buffers through the GPU that
+-        // the CPU never reads, and copying them back is most of a submit's memory sync (in Hyrule Field 68 -> 18 MB written
+-        // back a frame). Learned, not a plain size cap: the CPU does read
+-        // some large ones (wb_learn.h)
+-        const uint64_t wlo = p->lo + off, whi = p->lo + std::min(off + size, p->hi - p->lo);
++        p->gpu_written = true;
++        const uint64_t wlo = wlo_pre, whi = whi_pre;
++        const uint64_t gpu_delta = gpu - guest;
+         static thread_local std::vector<std::pair<uint64_t, uint64_t>> keep;
+-        if (!wb_leave_out(wlo, whi, keep)) writebacks.push_back({p, off, whi - p->lo});
+-        else {
+-            for (const auto& [klo, khi] : keep) writebacks.push_back({p, klo - p->lo, khi - p->lo});
++        if (!wb_leave_out(wlo, whi, keep)) {
++            texture_gpu_wrote(gpu, size);
++            writebacks.push_back({p, off, whi - p->lo});
++        } else {
++            for (const auto& [klo, khi] : keep) {
++                texture_gpu_wrote(klo + gpu_delta, khi - klo);
++                writebacks.push_back({p, klo - p->lo, khi - p->lo});
++            }
+             if (!dev.index_uint8) p->u8_omitted(wlo, whi, keep);
+             if (wb_skips_log()) wb_skip_note(wlo, whi);
+         }
+@@ -10300,6 +10306,7 @@ void shadows_reap() {
+ // minutes of play, gigabytes of it free space inside the blocks that evicting cannot give back, so the shadows would go and
+ // never return: the write-backs whole copies again for the rest of the session (58 fps -> 26). (The free space is of no use to the shadows
+ // themselves, which are allocations of their own: they are made only under the textures' lines. vram_pressure.h)
++bool shadow_sparse_on();
+ bool shadow_room(uint64_t n) {   // (the shadows' budget, and room in VRAM: the textures and the mirrors come first)
+     static const uint64_t cap = [] {
+         // (the writeback_shadow_mb setting, RX_VK_WB_SHADOW_MB: 0 Auto, else n + 1)
+@@ -10312,7 +10319,8 @@ bool shadow_room(uint64_t n) {   // (the shadows' budget, and room in VRAM: the
+     if (shadow_bytes + n > cap) return false;
+     uint64_t used = 0, allowed = 0, block_free = 0;
+     if (!vram_usage(&used, &allowed, &block_free) || !allowed) return true;
+-    return vram_pressure::shadow_fits(n, used, allowed, block_free);
++    return shadow_sparse_on() ? vram_pressure::sparse_shadow_fits(n, used, allowed, block_free)
++                              : vram_pressure::shadow_fits(n, used, allowed, block_free);
+ }
+ /// (longshot) A shadow is a sparse buffer whose blocks get memory as pages are first copied into them (shadow_bind), not the
+ /// whole pool at once: in a five-zone tour on a 16 GB card the shadows held 107 MB on average against 307, frames as smooth
+@@ -10425,13 +10433,16 @@ void shadows_check_room() {
+     if (!shadow_bytes && !wanted) return;
+     uint64_t used = 0, allowed = 0, block_free = 0;
+     if (!vram_usage(&used, &allowed, &block_free) || !allowed) return;
+-    if (!vram_pressure::shadows_go(used, allowed, block_free)) {
++    const bool sparse = shadow_sparse_on();
++    const bool go = sparse ? vram_pressure::sparse_shadows_go(used, allowed, block_free)
++                           : vram_pressure::shadows_go(used, allowed, block_free);
++    if (!go) {
+         int made = 0, tries = 0;
+         uint64_t made_bytes = 0;   // (what this check made, not what all the shadows are)
+         for (auto& [lo, p] : imported) {
+             if (!p.mirror || p.shadow || !p.shadow_wanted) continue;   // (mirror_free'd: cannot be made again, not a try)
+             const uint64_t n = p.hi - p.lo;
+-            if (!shadow_room(shadow_sparse_on() ? (64u << 10) : n)) continue;   // (too big to fit now, or past the budget: no attempt, a later check has room)
++            if (!shadow_room(sparse ? (64u << 10) : n)) continue;   // (too big to fit now, or past the budget: no attempt, a later check has room)
+             if (tries++ == 8) break;         // (hard cap on attempts per check: each is an allocation of the pool's whole size)
+             if (shadow_make(p)) made++, made_bytes += n;
+         }
+diff --git a/vk_texture.cpp b/vk_texture.cpp
+index 91c6b34..a2473e1 100644
+--- a/vk_texture.cpp
++++ b/vk_texture.cpp
+@@ -9922,6 +9922,14 @@ void texture_frame(uint64_t completed) {
+     // does, all of them, and of live textures only for the excess left after those, and only of ones long unused: vram_compact.h's
+     // hold_met and hold_target. So it does not stop at the first texture past the excess: what the dead targets hold is counted first
+     const bool by_hold = evict_to != 0 && !sweep;
++    constexpr size_t kMaxLiveEvictCount = 24;
++    constexpr uint64_t kMaxLiveEvictBytes = 32ull << 20;
++    constexpr size_t kEmergencyLiveEvictCount = 64;
++    constexpr uint64_t kEmergencyLiveEvictBytes = 96ull << 20;
++    const bool critical_oom = known && allowed && used > allowed && used - allowed > (64ull << 20);
++    const bool bypass_evict_cap = pool_emergency && known && allowed && used > allowed && used - allowed > (96ull << 20);
++    size_t live_evict_count = 0;
++    uint64_t live_evict_bytes = 0;
+     uint64_t hold_dead = 0, hold_live = 0;   // (what the dead targets hold; the live textures chosen so far)
+     if (by_hold)
+         for (auto& [last, tex] : order) {
+@@ -10006,6 +10014,17 @@ void texture_frame(uint64_t completed) {
+         // (a texture the GPU drew that still holds the game's content goes into the game's memory first: made again later, it is
+         // uploaded from there with what the GPU drew. Evicted without it, it comes back empty or stale: a terrain chunk dark, a
+         // tiled pattern over the Deku Tree's planks and Hyrule Field's path)
++        const bool live_evict = !overwritten && !obsolete;
++        if (live_evict) {
++            if (!critical_oom && tex->bytes <= (256ull << 10)) continue;
++            const size_t max_cnt = bypass_evict_cap ? kEmergencyLiveEvictCount : kMaxLiveEvictCount;
++            const uint64_t max_bytes = bypass_evict_cap ? kEmergencyLiveEvictBytes : kMaxLiveEvictBytes;
++            const uint64_t sz = tex->bytes + tex->pad;
++            if (live_evict_count >= max_cnt || (live_evict_bytes > 0 && (sz > max_bytes || live_evict_bytes > max_bytes - sz)))
++                continue;
++            live_evict_count++;
++            live_evict_bytes += sz;
++        }
+         evict.push_back({tex, !overwritten && tex->gpu_written && !tex->released && flushable(*tex), shifted, overwritten || obsolete});
+         pending_bytes += tex->bytes + tex->pad;
+         if (by_hold && !overwritten && !obsolete) hold_live += tex->bytes + tex->pad;
+diff --git a/vk_vma.cpp b/vk_vma.cpp
+index d6a6a56..a73c872 100644
+--- a/vk_vma.cpp
++++ b/vk_vma.cpp
+@@ -627,16 +627,22 @@ uint64_t reap_now(uint64_t want, bool vram) {
+     std::vector<Reaped> taken;
+     uint64_t got = 0;   // (what goes back to the driver: the dedicated allocations' bytes in the ledger asked)
+     const int l = vram ? 0 : 1;
++    constexpr size_t kMaxSyncReap = 6;
++    const bool sync_cap = want < (256ull << 20);
+     {
+         std::lock_guard lk(reap_mu);
+         if (compact_in_pass) return 0;   // (nothing of the pools freed inside a pass)
+-        // (every entry with something in that ledger, until what goes back covers want: the shares of blocks give nothing back
+-        // the driver counts, so with only those queued all of them go, their space for the next images of the blocks)
++        size_t sub_taken = 0;
+         for (auto it = reap_queue.begin(); it != reap_queue.end() && got < want;) {
+             if (!it->in(l)) {
+                 ++it;
+                 continue;
+             }
++            if (sync_cap && !it->returns[l] && sub_taken >= kMaxSyncReap) {
++                ++it;
++                continue;
++            }
++            if (!it->returns[l]) sub_taken++;
+             got += it->returns[l];
+             taken.push_back(std::move(*it));
+             it = reap_queue.erase(it);
+@@ -644,10 +650,32 @@ uint64_t reap_now(uint64_t want, bool vram) {
+         reaping += (int)!taken.empty();
+     }
+     if (taken.empty()) return 0;
+-    for (Reaped& r : taken) reap(r);
+-    std::lock_guard lk(reap_mu);
+-    for (const Reaped& r : taken) reaped_one(r, true);
+-    if (!--reaping) reap_done_cv.notify_all();
++    const auto t0 = std::chrono::steady_clock::now();
++    std::vector<Reaped> done_items;
++    std::vector<Reaped> leftover;
++    done_items.reserve(taken.size());
++    size_t sub_done = 0;
++    for (Reaped& r : taken) {
++        const bool is_sub = !r.returns[l];
++        if (sync_cap && is_sub &&
++            (sub_done >= kMaxSyncReap ||
++             (!done_items.empty() &&
++              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count() >= 1000))) {
++            leftover.push_back(std::move(r));
++            continue;
++        }
++        if (is_sub) sub_done++;
++        reap(r);
++        done_items.push_back(std::move(r));
++    }
++    const bool requeued = !leftover.empty();
++    {
++        std::lock_guard lk(reap_mu);
++        for (const Reaped& r : done_items) reaped_one(r, true);
++        for (Reaped& r : leftover) reap_queue.push_back(std::move(r));
++        if (!--reaping) reap_done_cv.notify_all();
++    }
++    if (requeued) reap_cv.notify_one();
+     return got;
+ }
+ uint64_t allocation_size(VmaAllocation allocation) {
+diff --git a/vram_compact.h b/vram_compact.h
+index 1c791cf..61bea2d 100644
+--- a/vram_compact.h
++++ b/vram_compact.h
+@@ -98,7 +98,7 @@ inline uint64_t past_allowance(uint64_t used, uint64_t allowed) {
+ }
+ 
+ /// The presents between the end of a run and the next look
+-inline uint64_t rest(bool is_pressed) { return is_pressed ? 120 : 600; }
++inline uint64_t rest(bool is_pressed) { return is_pressed ? 90 : 360; }
+ 
+ /// The free space the texture budget takes off the driver's count: the textures' pool's alone, which a run gives back. What the
+ /// other blocks hold free (the render targets', the buffers') stays in the count and no texture can take it; taken off as well,
+@@ -111,7 +111,7 @@ inline uint64_t reclaimable(uint64_t block_free, uint64_t pool_free) { return st
+ /// Preserves a 1800 MB baseline on < 8 GB cards for complex open-world scenes (e.g. Kokiri Forest, Hyrule Field).
+ inline uint64_t texture_min_floor(uint64_t allowed) {
+     if (!allowed) return 0;
+-    if (allowed < GLOBAL_MIN_GRAPHICS_REQ) return 1800ull << 20;
++    if (allowed < GLOBAL_MIN_GRAPHICS_REQ) return std::min<uint64_t>(1800ull << 20, allowed / 100 * 26);
+     return std::max<uint64_t>(1800ull << 20, allowed / 4);
+ }
+ 
+@@ -120,7 +120,14 @@ inline uint64_t texture_min_floor(uint64_t allowed) {
+ /// (#939) sat at 6128 MB of the 5231 it allowed with 1606 MB of textures, under the 1800 MB floor, so no rule could take one,
+ /// and Hyrule Field went from 31 to 14 fps until a restart. Past it the textures used in the eviction's last 60 presents are
+ /// what stays (vk_texture.cpp texture_frame's min_unused); within it the floor keeps the working set from a downward ratchet
+-inline uint64_t floor_within(uint64_t floor, uint64_t used, uint64_t allowed) { return allowed && used > allowed ? 0 : floor; }
++inline uint64_t floor_within(uint64_t floor, uint64_t used, uint64_t allowed) {
++    if (!allowed || !floor) return floor;
++    const uint64_t low = allowed / 100 * 90;
++    const uint64_t high = allowed / 100 * 98;
++    if (used <= low) return floor;
++    if (used >= high || high <= low) return 0;
++    return (uint64_t)((__uint128_t)floor * (high - used) / (high - low));
++}
+ 
+ /// The floor of the count line's squeeze (97% of the allowance): texture_min_floor, given way past the allowance (floor_within)
+ inline uint64_t count_line_floor(uint64_t used, uint64_t allowed) { return floor_within(texture_min_floor(allowed), used, allowed); }
+diff --git a/vram_pressure.h b/vram_pressure.h
+index 67448fb..a5fe0f8 100644
+--- a/vram_pressure.h
++++ b/vram_pressure.h
+@@ -25,6 +25,11 @@ inline bool shadows_go(uint64_t used, uint64_t allowed, uint64_t block_free) {
+     return allocated(used, block_free) > allowed / 100 * 95 || used > allowed / 100 * 99;
+ }
+ 
++inline bool sparse_shadows_go(uint64_t used, uint64_t allowed, uint64_t) {
++    if (!allowed) return false;
++    return used > allowed && used - allowed > (192ull << 20);
++}
++
+ /// Whether a shadow of n bytes may be made: with it, what is really allocated does not pass 90% nor the driver's own
+ /// count 97%. The textures come first: their budget gives way past 90% really allocated and is squeezed past a 97%
+ /// count, and a shadow adds its whole size to both (its memory is its own: the blocks' free space is of no use to it),
+@@ -37,4 +42,10 @@ inline bool shadow_fits(uint64_t n, uint64_t used, uint64_t allowed, uint64_t bl
+     return allocated(used, block_free) + n <= allowed / 100 * 90 && used + n <= allowed / 100 * 97;
+ }
+ 
++inline bool sparse_shadow_fits(uint64_t n, uint64_t used, uint64_t allowed, uint64_t block_free) {
++    if (!allowed) return true;
++    const uint64_t alloc = allocated(used, block_free);
++    return alloc <= allowed && n <= allowed - alloc && used <= allowed && n <= allowed - used;
++}
++
+ } // namespace mkwvk::vram_pressure
+diff --git a/wb_learn.h b/wb_learn.h
+index 47a0b46..7f001a0 100644
+--- a/wb_learn.h
++++ b/wb_learn.h
+@@ -78,18 +78,54 @@ public:
+     // The CPU reads (invalidate) or writes [lo, hi): from now on it is written back wherever a binding over it is planned. True
+     // when part of it was new and lay in a binding past its probation: that part's last write-back may have been left out (this
+     // touch found the stale copy)
++    void mark_followed(uint64_t lo, uint64_t hi, uint64_t cap, uint64_t sub) {
++        if (!cap || hi <= lo || hi - lo <= cap) return;
++        size_t idx = seen_lower_bound(lo);
++        if (idx == seen_.size() || seen_[idx].lo != lo || seen_[idx].hi != hi) {
++            const bool is_new = (idx == seen_.size() || seen_[idx].lo != lo);
++            if (is_new && seen_.size() >= max_seen) reset();
++            edges(lo, hi);
++            idx = seen_lower_bound(lo);
++            if (idx < seen_.size() && seen_[idx].lo == lo) {
++                seen_[idx] = Seen{lo, hi, 1, false, sub};
++            } else {
++                seen_.insert(seen_.begin() + (ptrdiff_t)idx, Seen{lo, hi, 1, false, sub});
++            }
++        }
++    }
++
+     bool read(uint64_t lo, uint64_t hi) {
++        return read_and_promote(lo, hi, false, 0);
++    }
++
++    bool read_and_promote(uint64_t lo, uint64_t hi, bool write, uint64_t promote_max_bytes) {
+         if (hi <= lo) return false;
+-        const bool known = covered(lo, hi);
+-        if (!known) add_read(lo, hi);
+-        if (known) return false;
++        if (covered(lo, hi)) return false;
++        bool stale = false;
++        std::vector<Range> promos;
+         size_t idx = seen_lower_bound(hi);
+         while (idx > 0) {
+             --idx;
+-            if (seen_[idx].hi > lo && seen_[idx].left_out) return true;
++            if (seen_[idx].hi > lo && seen_[idx].left_out) {
++                stale = true;
++                if (write) {
++                    const uint64_t blo = seen_[idx].lo;
++                    const uint64_t bhi = seen_[idx].hi;
++                    if (promote_max_bytes && (bhi - blo) <= promote_max_bytes) {
++                        promos.push_back(Range{blo, bhi});
++                    } else {
++                        constexpr uint64_t kChunk = 64ull << 10;
++                        const uint64_t clo = std::max(blo, lo & ~(kChunk - 1));
++                        const uint64_t chi = std::min(bhi, ((hi + kChunk - 1) & ~(kChunk - 1)));
++                        if (chi > clo) promos.push_back(Range{clo, chi});
++                    }
++                }
++            }
+             if (seen_[idx].lo + kFar < lo) break;
+         }
+-        return false;
++        add_read(lo, hi);
++        for (const Range& pr : promos) add_read(pr.lo, pr.hi);
++        return stale;
+     }
+ 
+     // Whether [lo, hi) is in a large binding followed here (a CPU write there is one to note with read(); the CPU's other writes,
