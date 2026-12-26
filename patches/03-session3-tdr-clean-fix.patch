@@ -1,0 +1,151 @@
+diff --git a/vk_memory.cpp b/vk_memory.cpp
+--- a/vk_memory.cpp
++++ b/vk_memory.cpp
+@@ -7143,15 +7143,21 @@
+     bool stale;
+     {
+         std::lock_guard lk(wb_learn_mu);
+-        // (only in a large binding followed: the CPU's other reads and writes, all over memory, would only fill the table)
+         if (!wb_table.followed(guest, guest + size)) return;
+-        stale = wb_table.read(guest, guest + size);
++        stale = wb_table.read_and_promote(guest, guest + size, write, 0);
+         if (stale) st_wb_stale++;
+     }
+     static std::atomic<int> told{0};
+     if (stale && told++ < 20)
+         logf("vk: the CPU %s %#llx +%#llx, in a binding whose write-back was left out: written back from now on (RX_VK_WB_MAX_KB=0: "
+              "every one)", write ? "wrote" : "read", (unsigned long long)guest, (unsigned long long)size);
++}
++void wb_mark_followed(uint64_t lo, uint64_t hi) {
++    if (!wb_cap() || hi <= lo || hi - lo <= wb_cap()) return;
++    std::lock_guard lk(wb_learn_mu);
++    if (hi <= (kPages << kPageShift))
++        wb_followed_ever.mark(lo >> kPageShift, (hi - 1) >> kPageShift);
++    wb_table.mark_followed(lo, hi, wb_cap(), mirror_epoch);
+ }
+ void memory_note_cpu_read(uint64_t guest, uint64_t size) { memory_note_cpu_access(guest, size, false); }
+ bool memory_wb_followed(uint64_t lo, uint64_t hi) {
+@@ -8047,7 +8053,9 @@
+         st_sparse_in_place++;
+         return remember({p->buffer, off, size, 0});
+     }
+-    sparse_touch(*p, off, size);   // (its mirror's blocks are in use: all with memory, or those without past every game pool)
++    sparse_touch(*p, off, size);
++    const uint64_t wlo_pre = p->lo + off, whi_pre = p->lo + std::min(off + size, p->hi - p->lo);
++    if (written && whi_pre > wlo_pre && (whi_pre - wlo_pre) > wb_cap()) wb_mark_followed(wlo_pre, whi_pre);
+     if (p->synced_epoch != mirror_epoch) mirror_sync(*p);
+     if (written) {
+         p->gpu_written = true;   // (its mirror kept: mirrors_give_back)
+diff --git a/vk_vma.cpp b/vk_vma.cpp
+--- a/vk_vma.cpp
++++ b/vk_vma.cpp
+@@ -627,22 +627,14 @@
+     std::vector<Reaped> taken;
+     uint64_t got = 0;   // (what goes back to the driver: the dedicated allocations' bytes in the ledger asked)
+     const int l = vram ? 0 : 1;
+-    constexpr size_t kMaxSyncReap = 6;
+-    const bool sync_cap = want < (256ull << 20);
+     {
+         std::lock_guard lk(reap_mu);
+-        if (compact_in_pass) return 0;   // (nothing of the pools freed inside a pass)
+-        size_t sub_taken = 0;
++        if (compact_in_pass) return 0;
+         for (auto it = reap_queue.begin(); it != reap_queue.end() && got < want;) {
+             if (!it->in(l)) {
+                 ++it;
+                 continue;
+             }
+-            if (sync_cap && !it->returns[l] && sub_taken >= kMaxSyncReap) {
+-                ++it;
+-                continue;
+-            }
+-            if (!it->returns[l]) sub_taken++;
+             got += it->returns[l];
+             taken.push_back(std::move(*it));
+             it = reap_queue.erase(it);
+@@ -650,32 +642,10 @@
+         reaping += (int)!taken.empty();
+     }
+     if (taken.empty()) return 0;
+-    const auto t0 = std::chrono::steady_clock::now();
+-    std::vector<Reaped> done_items;
+-    std::vector<Reaped> leftover;
+-    done_items.reserve(taken.size());
+-    size_t sub_done = 0;
+-    for (Reaped& r : taken) {
+-        const bool is_sub = !r.returns[l];
+-        if (sync_cap && is_sub &&
+-            (sub_done >= kMaxSyncReap ||
+-             (!done_items.empty() &&
+-              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count() >= 1000))) {
+-            leftover.push_back(std::move(r));
+-            continue;
+-        }
+-        if (is_sub) sub_done++;
+-        reap(r);
+-        done_items.push_back(std::move(r));
+-    }
+-    const bool requeued = !leftover.empty();
+-    {
+-        std::lock_guard lk(reap_mu);
+-        for (const Reaped& r : done_items) reaped_one(r, true);
+-        for (Reaped& r : leftover) reap_queue.push_back(std::move(r));
+-        if (!--reaping) reap_done_cv.notify_all();
+-    }
+-    if (requeued) reap_cv.notify_one();
++    for (Reaped& r : taken) reap(r);
++    std::lock_guard lk(reap_mu);
++    for (const Reaped& r : taken) reaped_one(r, true);
++    if (!--reaping) reap_done_cv.notify_all();
+     return got;
+ }
+ uint64_t allocation_size(VmaAllocation allocation) {
+diff --git a/vram_compact.h b/vram_compact.h
+--- a/vram_compact.h
++++ b/vram_compact.h
+@@ -98,7 +98,7 @@
+ }
+ 
+ /// The presents between the end of a run and the next look
+-inline uint64_t rest(bool is_pressed) { return is_pressed ? 90 : 360; }
++inline uint64_t rest(bool is_pressed) { return is_pressed ? 120 : 600; }
+ 
+ /// The free space the texture budget takes off the driver's count: the textures' pool's alone, which a run gives back. What the
+ /// other blocks hold free (the render targets', the buffers') stays in the count and no texture can take it; taken off as well,
+@@ -122,8 +122,8 @@
+ /// what stays (vk_texture.cpp texture_frame's min_unused); within it the floor keeps the working set from a downward ratchet
+ inline uint64_t floor_within(uint64_t floor, uint64_t used, uint64_t allowed) {
+     if (!allowed || !floor) return floor;
+-    const uint64_t low = allowed / 100 * 90;
+-    const uint64_t high = allowed / 100 * 98;
++    const uint64_t low = (uint64_t)((__uint128_t)allowed * 90 / 100);
++    const uint64_t high = (uint64_t)((__uint128_t)allowed * 98 / 100);
+     if (used <= low) return floor;
+     if (used >= high || high <= low) return 0;
+     return (uint64_t)((__uint128_t)floor * (high - used) / (high - low));
+diff --git a/vram_pressure.h b/vram_pressure.h
+--- a/vram_pressure.h
++++ b/vram_pressure.h
+@@ -25,9 +25,8 @@
+     return allocated(used, block_free) > allowed / 100 * 95 || used > allowed / 100 * 99;
+ }
+ 
+-inline bool sparse_shadows_go(uint64_t used, uint64_t allowed, uint64_t) {
+-    if (!allowed) return false;
+-    return used > allowed && used - allowed > (192ull << 20);
++inline bool sparse_shadows_go(uint64_t used, uint64_t allowed, uint64_t block_free) {
++    return shadows_go(used, allowed, block_free);
+ }
+ 
+ /// Whether a shadow of n bytes may be made: with it, what is really allocated does not pass 90% nor the driver's own
+@@ -43,9 +42,7 @@
+ }
+ 
+ inline bool sparse_shadow_fits(uint64_t n, uint64_t used, uint64_t allowed, uint64_t block_free) {
+-    if (!allowed) return true;
+-    const uint64_t alloc = allocated(used, block_free);
+-    return alloc <= allowed && n <= allowed - alloc && used <= allowed && n <= allowed - used;
++    return shadow_fits(n, used, allowed, block_free);
+ }
+ 
+ } // namespace mkwvk::vram_pressure
