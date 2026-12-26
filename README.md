@@ -70,6 +70,18 @@ Inspect this repo and my local Longshot installation (version, GPU, VRAM, and dr
 4. Only apply patches/ if my Longshot version matches v4.3.1 (or rebase cleanly) and verify Longshot.exe verify passes.
 ```
 
+## Credits & Upstream
+
+All core technology, the Vulkan renderer, and every `RX_VK_*` / `settings.toml` tuning knob used here belong to the **Longshot** project and its upstream contributors. This repo only provides tuned config presets and small `gpu/vk/` diffs on top of their work.
+
+- **Longshot** — MagicBeanDev ([longshot.magicbean.dev](https://longshot.magicbean.dev) / [git.magicbean.dev/MagicBeanDev/Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) / [TheProjectNavi/Longshot](https://github.com/TheProjectNavi/Longshot))
+- **Hookshot** & **mkw-recomp** — direct predecessor and the Switch 2 NVN2 Vulkan backend (`gpu/vk/`)
+- **TOTKPort (`a64-kit`)** (NotRexed) — Horizon OS (`host/`) and native NVN foundation
+- **`totk-pc-recomp`** (Valiantsin Dzerakh) — NVN-on-Vulkan runtime design (VRAM mirror, page write generations, background pipeline builds) and mod/cheat loader foundation
+- **Eden Emulator Project / Eglantine**, **yuzu**, and **suyu** — `vk/eden/` SPIR-V shader recompiler, Ampere-to-Maxwell lowering, and `sirit` mesh shader ops
+- **LASRecomp** (`Peiikai`) & **MacNativeGames** (`jhaizhou`, `h1k421`) — NVN API and ASTC/block-linear texture decoding (`gpu/vk/texdecode/`)
+- **Upscalers & Third-Party Libraries** — AMD FidelityFX SDK, NVIDIA Streamline, Intel XeSS, Qualcomm Snapdragon GSR 2, MAKO (`eugeniosegala/MAKO`), RenoDX (`ShortFuse`), `shaderc`, `SDL2`, `zstd`, and the other open-source components listed in Longshot's `third_party/` notices
+
 ## License
 
 GPL-3.0-or-later, matching upstream Longshot.
