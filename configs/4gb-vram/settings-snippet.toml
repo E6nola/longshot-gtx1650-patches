@@ -1,0 +1,10 @@
+# Merge these keys into your existing profile/settings/settings.toml
+# Do NOT replace your whole settings.toml (it holds your personal keybinds).
+
+[graphics]
+# Optional for 4 GB VRAM GPUs (range 50-90, 0 = Auto/80)
+compact_pct = 86
+
+["system/memory-settings"]
+# Disables P1 ASTC upload deferral cleanly without launcher rejection
+upload_budget_us = 1
