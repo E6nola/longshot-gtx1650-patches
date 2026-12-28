@@ -2,15 +2,19 @@
 
 Vulkan renderer patches and runtime configuration for **Longshot v4.3.1**, tuned around 4 GB VRAM laptops (tested on Ryzen 5 5600H, GTX 1650 Mobile 4 GB GDDR6, 16 GB DDR4, NVIDIA driver 621.47, 1080p@180Hz).
 
-This repository contains **source patches and config snippets only**. No game files, binaries, shader caches, or saves are included.
+This repository contains **source patches and config snippets only**. No game files, binaries, shader caches, PGO profiles, or saves are included.
+
+![Hyrule Field Market 1080p native benchmark overlay on GTX 1650 Mobile](assets/hyrule-field-market-1080p.jpg)
+
+*Live smoke capture on `hyrule60_v4` (Hyrule Field Market, 1920x1080 100% native, FG off, upscaling off). Single-frame overlay shows 42 FPS with HUD timing active; full 3x cold boot unprofiled medians are in the table below.*
 
 ## Pick the Right Folder (Read First)
 
 Do not copy the 4 GB VRAM caps onto a 6 GB / 8 GB+ GPU, or you will artificially restrict its texture and mirror budgets.
 
 1. **`configs/general-safe/`** — Plug-and-play `longshot_env.txt` for **any GPU (NVIDIA / AMD / Intel, 6 GB+ VRAM)**. Contains only universal flags (`PCACHE_LOAD`, `SHADOW_SPARSE=0`, `MEMORY_PRIORITY`, `TARGET_REUSE_MEMORY`, `IMAGE_PREALLOC`, `WB_MAX_KB`, `RECORDER_RING_MB`) without VRAM caps or NVIDIA Reflex overrides.
-2. **`configs/4gb-vram/`** — Plug-and-play `longshot_env.txt` + `settings.toml` snippet specifically for **4 GB VRAM NVIDIA laptops** on Longshot v4.3.1 (`RX_VK_VRAM_MB=1024`, `RX_VK_MIRROR_MB=961`, `RX_VK_COMPACT_PCT=86`, `RX_VK_SHADOW_SPARSE=0`, `upload_budget_us = 1`). Works with the stock `longshot_vk.dll` — no compile required.
-3. **`patches/`** — Optional C++ source diffs for Longshot v4.3.1 `gpu/vk/` if you want to rebuild `longshot_vk.dll` yourself. **Important:** use `03-session3-tdr-clean-fix.patch` and keep stock `vk_replay.cpp` / `vk_texture.cpp` `ALL_COMMANDS_BIT` barriers intact (see below).
+2. **`configs/4gb-vram/`** — Plug-and-play `longshot_env.txt` + `settings.toml` snippet specifically for **4 GB VRAM NVIDIA laptops** on Longshot v4.3.1 (`RX_VK_VRAM_MB=1024`, `RX_VK_MIRROR_MB=1201`, `RX_VK_COMPACT_PCT=86`, `RX_VK_SHADOW_SPARSE=0`, `RX_VK_READBACK_LATE=newest`, `RX_VK_MSYNC_PASS=0`, `upload_budget_us = 1`). Works with the stock `longshot_vk.dll` — no compile required.
+3. **`patches/`** — Optional C++ source diffs for Longshot v4.3.1 `gpu/vk/` if you want to rebuild `longshot_vk.dll` yourself. **Recommended stack on stock v4.3.1:** apply `03-session3-tdr-clean-fix.patch`, then `04-session4-hyrule60-v4.patch`, and copy `wb_slab_shadow.h` into `gpu/vk/` (keeps stock `ALL_COMMANDS_BIT` barriers intact). Patches `01` and `02` are archived earlier experiments and are **not** prerequisites for `03` + `04`.
 
 ## Backup & Rollback First
 
@@ -50,33 +54,59 @@ Narrowing/removing `ALL_COMMANDS_BIT` barriers from Session 1 combined with `RX_
 
 Visual gate (1080p Adult Link Kakariko): `masked SSIM = 0.999913` (`>= 0.9998`).
 
+### Session 4 — Hyrule Field Market (Native 1:1 1080p, FG OFF)
+
+Heaviest field area (`index=31`, 12:00 noon, `resolution = 1`, `dlss = "off-no-upscaling"`, `upscaling = "lanczos"`, `sharpness = 30`, stock barriers intact). Rebuilt with `03` + `04` + `wb_slab_shadow.h` (Full LTO + local Hyrule Field PGO `73.66B` counts, which added ~`+1.10 FPS` median over shipped PGO; record your own `.profdata` locally if rebuilding).
+
+| Metric | Pre-Session 4 Baseline (`03` only) | Winner 3x Cold Boot Avg | Live Smoke (`s4_live_smoke`) | Delta (3-boot vs Base) |
+|---|---:|---:|---:|---:|
+| Median FPS | 36.39 (27.48 ms) | **44.81** (22.32 ms) | **44.84** (22.30 ms) | **+8.42 FPS (+23.1%)** |
+| Mean FPS | 35.92 (27.84 ms) | **43.88** (22.79 ms) | 43.74 (22.86 ms) | +7.96 FPS (+22.2%) |
+| p95 / p99 frame time | 33.98 / 38.79 ms | **27.83 / 32.57 ms** | 28.41 / 37.34 ms | -6.15 / -6.22 ms |
+| 1% low | 23.88 FPS (41.89 ms) | **27.17 FPS** (best 29.20) | 22.97 FPS (43.54 ms) | +3.29 FPS |
+| Frames > 16.67 ms | 100.0% | 99.97% | 99.72% | -0.03 pp |
+| Frames > 30.0 ms | 23.40% | **2.40%** | 2.78% | **-89.7%** |
+| GPU time (med / max) | 21.5 / 25.2 ms | **18.0 / 19.6 ms** | **17.6 / 19.7 ms** | -3.5 / -5.6 ms |
+| `m wb` pass time | 2.317 ms | **0.366 ms** | — | **-84.2%** |
+| PCIe fallback max | 1,110.2 MB | **0.0–0.9 MB** | 1.2 MB | **-99.9%** |
+| Driver VRAM / allowed | 3,567 / 3,352 MB | 3,515 / 3,354 MB | 3,428 / 3,355 MB | -52 to -139 MB |
+| `DEVICE_LOST` / `nvlddmkm` 153 / `wb_to` | no / 0 / 0 | **no / 0 / 0** | **no / 0 / 0** | Clean |
+
+Regressions on the same build:
+- **Hyrule Field Lostwood (1080p native):** `47.94 -> 53.42 FPS` median (`gpu_ms_med 17.9 -> 14.7 ms`, PCIe `1,210 -> 0.0 MB`, VRAM `3,314 / 3,355 MB`).
+- **Hyrule Castle Fairy Fountain (3/3) & 7-Zone Heavy Churn x2 (14 teleports, 38 compactions, peak 3,875 / 3,360 MB):** PASS (`lost=false`, `wb_to=0`, `nvlddmkm=0`, `env_warn=0`).
+
 ## Honest Hardware Limits
 
-- **Not a locked 60 FPS** on a 4 GB GTX 1650 Mobile at native 1080p. Pure GPU frame time hits `14.95 ms` median / `27.6 ms` max at pinned `1785 MHz` boost (61 C, zero throttling), and fixed overhead leaves ~1.39 GB of the 3.35 GB DXGI allowance for textures, render targets, and shadows.
+- **Not a locked 60 FPS** on a 4 GB GTX 1650 Mobile at native 1080p. In Hyrule Field Market, clocks lock at `1785/6351 MHz` (61–63 C, 90–94% play utilization, no thermal throttling), and frame time splits into two hard ceilings:
+  - **GPU-only (`17.6–18.0 ms`, ~55.6–56.8 FPS ceiling):** `PASS_TIMING=2` serial breakdown (`19.83 ms` w/ timestamp overhead) shows `m pass` `12.373 ms` (69.1%), `m dispatch` `3.440 ms` (19.2%), `m barrier` `0.532 ms` (required `ALL_COMMANDS_BIT`), `m sharpen` `0.476 ms`, `m wb` `0.366 ms`, `u msync` DMA `1.008 ms` (`5.90 MB/f`, ~5.85 GB/s on PCIe 3.0 x8), `u astc` `0.562 ms`.
+  - **Non-GPU / sync bubble (`4.3–4.7 ms`):** wall `22.30–22.35 ms` vs GPU `17.6–18.0 ms`. Even when accidentally tested at `960x540` (50%, dusk), GPU time dropped to `15.15 ms` while wall time stayed at `19.60 ms` (`51.02 FPS`) with the same `4.45 ms` bubble.
+- **FSR 3.1 FG on 4 GB VRAM:** adds extra VRAM and compute load on an already saturated budget (`p99` jumped to `121.82 ms` and `> 3452 MB` hit `36.86%` in the earlier FG check), causing noticeable stuttering in practice.
+- **Rejected tweaks (do not waste time retrying):** `RX_VK_WB_MAX_KB=16`, `WB_SLAB_MB=16` (thrashing) or `64` (WDDM spill), `VRAM_MB=640`, `STAGING_KEEP_MB=32`, `IMAGE_PREALLOC=0`, `COMPACT_PCT=92`, `MIRROR_MB=1301`, `TARGET_POOL_MB=64` + `EVICT_BY_PRESENTS=1` + `upload_budget_us=1501/501`, `STAGING_BURST_S=4`, `PRESENTS_AHEAD=2`, `PRESENT_AFTER_SIGNAL=0`, `RECORDER_CHUNK_KB=16`, `RECORDER_SPIN_US=200`, `QUEUE_PRIORITY=high`, `PART_ADAPTIVE=0`, `UB_CUR_ONLY=1`, `ASTC_BC_ROWS=8`, `PCACHE_LOAD=0` (40.1 s compile stall), `NAN_GUARD=0`, and `MMA_UNROLL=1 + STAGE_B=1`.
 - **30 FPS cap note:** all measurements above were run **uncapped**. In `zoras_domain`, occasional spikes still exceeded 33.3 ms, so capping at 30 FPS will feel much smoother overall rather than guaranteeing zero hitches everywhere.
 - **2-frame blank weapon slot on `R` release:** native UI behavior in the game (slot clears on frame +1, new weapon textures upload on frame +2, icon + count render on frame +3).
 
 ## What the Optional Patches Do
 
-Apply in order onto Longshot v4.3.1 `gpu/vk/` and rebuild `longshot_vk.dll` (tested with Clang 23, `-O3 -flto=full -march=native -Wl,--icf=safe`, plus shipped PGO profile):
+**Recommended clean build (apply directly onto stock Longshot v4.3.1 `gpu/vk/`):**
 
-1. `patches/01-session1-renderer-overhead.patch` (`vk_draw.cpp`, `vk_memory.cpp`, `vk_replay.cpp`, `vk_texture.cpp`, `vk_work.h`):
-   - Drops redundant recording-start full barriers and narrows present blit + initial image transitions.
-   - Separates upload command buffer barrier tracking from main replay CB epoch.
-   - Batches `msync` dispatches per recording (`-70%`).
-   - Gates AMD clear workaround to `VK_DRIVER_ID_AMD_PROPRIETARY` and uses `push_descriptor_set_with_template`.
-   - Lowers sparse shadow threshold (`256 KB -> 16 KB`) when sparse shadows are enabled.
-2. `patches/02-session2-vram-wblearn-stutter.patch` (`vk_memory.cpp`, `vk_texture.cpp`, `vk_vma.cpp`, `vram_compact.h`, `vram_pressure.h`, `wb_learn.h`):
-   - Amortizes live VRAM eviction (bounded per-frame budget + `<= 256 KB` guard + FIFO-safe `reap_now` cap + sparse shadow margin).
-   - Bounds emergency eviction (`64/96 MB`) with pre-add byte checks and overflow guards.
-   - Tracks followed `wb_learn` ranges via `mark_followed`, defers promotion, and chunks promotes to 64 KB.
-
-3. `patches/03-session3-tdr-clean-fix.patch` (`vk_memory.cpp`, `vk_vma.cpp`, `vram_compact.h`, `vram_pressure.h`):
+1. Apply `patches/03-session3-tdr-clean-fix.patch` (`vk_memory.cpp`, `vk_vma.cpp`, `vram_compact.h`, `vram_pressure.h`):
    - Keeps `texture_gpu_wrote` unconditional while retaining `wb_mark_followed` + `read_and_promote`.
    - Restores stock `reap_now` in `vk_vma.cpp` (removes `kMaxSyncReap=6` requeueing and stale `got` return).
    - Restores stock `rest(120:600)` and exact `__uint128_t` `floor_within` ramp in `vram_compact.h`.
    - Delegates `sparse_shadows_go` / `sparse_shadow_fits` back to stock `shadows_go` / `shadow_fits` (removes `+192 MB` oversubscription).
    - Leaves all `vk_replay.cpp` and `vk_texture.cpp` `ALL_COMMANDS_BIT` barriers at stock to prevent GPU TDR (`VK_ERROR_DEVICE_LOST`) on 4 GB GPUs.
+2. Copy `patches/wb_slab_shadow.h` into `gpu/vk/`.
+3. Apply `patches/04-session4-hyrule60-v4.patch` (`vk_memory.cpp`, `vk_draw.cpp`):
+   - Integrates the non-sparse 32 MB `wb_slab_shadow` LRU pool (`512 x 64 KB`, zero `vkQueueBindSparse`) with monotonic generation tracking, same-batch anti-evict, `lookup_and_pin_gen`, and overflow-safe `forget_range(UINT64_MAX)`.
+   - Adds safe `off + size` clamping in `vk_memory.cpp`.
+   - Uses `vkCmdPushDescriptorSetWithTemplateKHR` (`dt->push_tpl`) in `bind_descriptors_lean()`.
+4. Rebuild `longshot_vk.dll` (tested with Clang 23, `-O3 -flto=full -march=native -Wl,--icf=safe`, plus local PGO profile if desired).
+
+### Archived Earlier Diffs (Not Required for the `03` + `04` Stack)
+
+1. `patches/01-session1-renderer-overhead.patch` (`vk_draw.cpp`, `vk_memory.cpp`, `vk_replay.cpp`, `vk_texture.cpp`, `vk_work.h`) — narrowed barriers from Session 1; **do not use** on 4 GB GPUs because narrowing `ALL_COMMANDS_BIT` triggers TDR under VRAM pressure.
+2. `patches/02-session2-vram-wblearn-stutter.patch` (`vk_memory.cpp`, `vk_texture.cpp`, `vk_vma.cpp`, `vram_compact.h`, `vram_pressure.h`, `wb_learn.h`) — Session 2 eviction/stutter work kept for reference.
 
 ## Adapting for Your Own GPU (or Ask Your Coding Agent)
 
@@ -86,8 +116,8 @@ If you have a different GPU, VRAM size, or Longshot version, do not blindly appl
 Inspect this repo and my local Longshot installation (version, GPU, VRAM, and driver).
 1. Back up my saves/, longshot_vk.dll, longshot_env.txt, and settings.toml first.
 2. Check which flags in configs/general-safe/ and configs/4gb-vram/ still exist in my Longshot version's gpu/vk/ and game/settings_abi.h.
-3. Do NOT apply RX_VK_VRAM_MB=1024, RX_VK_MIRROR_MB=961, or compact_pct=86 if my GPU has >4 GB VRAM; remove NVIDIA Reflex overrides on AMD/Intel.
-4. Only apply patches/ if my Longshot version matches v4.3.1 (or rebase cleanly) and verify Longshot.exe verify passes.
+3. Do NOT apply RX_VK_VRAM_MB=1024, RX_VK_MIRROR_MB=1201, or compact_pct=86 if my GPU has >4 GB VRAM; remove NVIDIA Reflex overrides on AMD/Intel.
+4. Only apply patches/03 + patches/wb_slab_shadow.h + patches/04 if my Longshot version matches v4.3.1 (or rebase cleanly) and verify Longshot.exe verify passes.
 ```
 
 ## Credits & Upstream
