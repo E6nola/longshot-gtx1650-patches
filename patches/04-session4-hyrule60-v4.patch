@@ -1,0 +1,459 @@
+--- a/vk_memory.cpp
++++ b/vk_memory.cpp
+@@ -50,6 +50,7 @@
+ #include "span_segments.h"   // (longshot: SegMem's cuts, below with the admission)
+ #include "wb_learn.h"
+ #include "wb_cpu_words_fast.h"
++#include "wb_slab_shadow.h"
+ #include "mem_check.h"   // (RX_VK_MEM_CHECK: the memory sync's rules, counted)
+ #include "late_replay.h"   // (a capture's late pages, completed at its take)
+ #include "mirror_inherit.h"
+@@ -4051,12 +4052,23 @@
+ }
+ constexpr unsigned kStampShift = 16;   // (a block: 64 KB of guest memory, 64 KB of stamps)
+ constexpr uint64_t kStampBlock = 1ull << kStampShift, kStampMask = kStampBlock - 1, kStampMax = 64ull << 20;
++bool shadow_sparse_on();
++bool wb_slab_on();
++bool wb_slab_ensure();
++VkBuffer wb_slab_buf_handle();
++VkDeviceAddress wb_slab_base_addr();
++uint64_t wb_slab_held_bytes();
++uint64_t wb_slab_cur_gen(uint64_t pool_lo, uint64_t guest_addr);
++bool wb_slab_lookup_pin(uint64_t pool_lo, uint64_t guest_addr, uint64_t pin_val, uint64_t& off_out, uint64_t& gen_out);
++bool wb_slab_lookup_pin_gen(uint64_t pool_lo, uint64_t guest_addr, uint64_t expected_gen, uint64_t pin_val, uint64_t& off_out);
++inline VkBuffer eff_shadow_of(const Pool& p) { return p.shadow ? p.shadow : (wb_slab_on() ? wb_slab_buf_handle() : VK_NULL_HANDLE); }
+ struct StampBlock {
+     VkBuffer buf = VK_NULL_HANDLE;
+     VmaAllocation alloc = nullptr;
+     VkDeviceAddress address = 0;
+     uint64_t pool = 0;                  // (the pool's lo: the stamps say which guest words a write-back of it wrote)
+-    VkBuffer shadow = VK_NULL_HANDLE;   // (the shadow they are for: the fixes read the words there)
++    VkBuffer shadow = VK_NULL_HANDLE;
++    uint64_t slab_gen = 0;
+     uint64_t since = 0;                 // (the first recording whose write-backs stamp it; 0 until filled)
+     uint64_t page_since[kStampBlock >> kPageShift] = {};   // (a page's own, when later: RX_VK_LATE_STAMPS_RECLAIM, late_fix_emit)
+     uint64_t late = 0;                  // (the last recording that found a late page in it, made or stamped it)
+@@ -4081,9 +4093,11 @@
+ // in it: a capture taken before the write-back is done may merge from its stamps at its take (late_fix_build), so the
+ // block is not idle for kStampIdle recordings from then, by the newest recording begun, nor let go while such a
+ // capture is not taken: stamp_taken_done)
+-uint64_t stamp_address(const Pool& p, uint64_t guest, bool use = false) {   // (0: none, or not filled yet)
++uint64_t stamp_address(const Pool& p, uint64_t guest, bool use = false) {
+     const auto it = stamp_blocks.find(guest >> kStampShift);
+-    if (it == stamp_blocks.end() || !it->second.since || it->second.pool != p.lo || it->second.shadow != p.shadow) return 0;
++    const VkBuffer eff_sh = eff_shadow_of(p);
++    const uint64_t eff_gen = (!p.shadow && eff_sh) ? wb_slab_cur_gen(p.lo, guest) : 0;
++    if (!eff_sh || (!p.shadow && !eff_gen) || it == stamp_blocks.end() || !it->second.since || it->second.pool != p.lo || it->second.shadow != eff_sh || it->second.slab_gen != eff_gen) return 0;
+     if (use && late_stamps_reclaim_on()) it->second.late = std::max({it->second.late, mem_rec_value, mem_rec_high});
+     return it->second.address + (guest & kStampMask);
+ }
+@@ -4116,7 +4130,7 @@
+ void stamps_drop_unused() {
+     for (auto it = stamp_blocks.begin(); it != stamp_blocks.end();) {
+         const auto pi = imported.find(it->second.pool);
+-        if (pi != imported.end() && pi->second.shadow) { ++it; continue; }
++        if (pi != imported.end() && (pi->second.shadow || (wb_slab_on() && it->second.shadow == wb_slab_buf_handle() && it->second.slab_gen == wb_slab_cur_gen(it->second.pool, it->first << kStampShift)))) { ++it; continue; }
+         const bool counted = late_stamps_reclaim_on();   // (in the budget until destroyed, as the idle ones: see stamp_room)
+         dead_stamps.push_back({it->second.buf, it->second.alloc, counted ? std::max(mem_rec_value, mem_rec_high) : mem_rec_value,
+                                counted});   // (with the switch by the newest recording begun, as stamp_blocks_reclaim's)
+@@ -4127,7 +4141,7 @@
+     }
+     std::erase_if(stamp_let_go, [](const auto& kv) {   // (as main drops such a block: none made again for it)
+         const auto pi = imported.find(kv.first);
+-        if (pi != imported.end() && pi->second.shadow) return false;
++        if (pi != imported.end() && (pi->second.shadow || wb_slab_on())) return false;
+         for (const auto& [key, lg] : kv.second) stamp_dead(lg.b.buf, lg.b.alloc, lg.at);
+         stamp_let_go_n -= kv.second.size();
+         return true;
+@@ -4184,7 +4198,9 @@
+ }
+ bool stamp_block_make(Pool& p, uint64_t guest, StampMake kind = StampMake::own) {
+     const uint64_t key = guest >> kStampShift;
+-    if (!p.shadow || stamp_blocks.count(key)) return false;
++    const VkBuffer eff_sh = eff_shadow_of(p);
++    const uint64_t eff_gen = (!p.shadow && eff_sh) ? wb_slab_cur_gen(p.lo, guest) : 0;
++    if (!eff_sh || (!p.shadow && !eff_gen) || stamp_blocks.count(key)) return false;
+     const StampLetGo* lg = nullptr;   // (let go idle: the block as it was, stamp_let_go)
+     for (const auto& [lo, keys] : stamp_let_go)
+         if (const auto it = keys.find(key); it != keys.end()) {
+@@ -4192,7 +4208,7 @@
+             lg = &it->second;
+         }
+     StampBlock b;
+-    const bool as_was = lg && lg->b.shadow == p.shadow;   // (its stamps still right: no fill. Another shadow's: filled again)
++    const bool as_was = lg && lg->b.shadow == eff_sh && lg->b.slab_gen == eff_gen;
+     if (as_was) b = lg->b;
+     else if (lg) b.buf = lg->b.buf, b.alloc = lg->b.alloc;
+     else if (!stamp_room(kind) || !create_device_buffer(kStampBlock, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+@@ -4202,7 +4218,7 @@
+     da.buffer = b.buf;
+     b.address = vkGetBufferDeviceAddress(dev.device, &da);
+     // (its age the newest recording begun: a held present's, or a resumed queue's, is older than the ones made before it)
+-    b.pool = p.lo, b.shadow = p.shadow, b.late = std::max(mem_rec_value, mem_rec_high);
++    b.pool = p.lo, b.shadow = eff_sh, b.slab_gen = eff_gen, b.late = std::max(mem_rec_value, mem_rec_high);
+     stamp_blocks.emplace(key, b);
+     stamp_let_go_erase(p.lo, key);
+     stamp_pools[p.lo]++;
+@@ -4241,6 +4257,7 @@
+ struct LatePage {   // (a page with fixes: until they are done, a read of it on the CPU waits as before)
+     uint64_t pool = 0, stamp_key = UINT64_MAX;   // (what its fixes read: the pool's shadow, its stamp block)
+     VkBuffer shadow = VK_NULL_HANDLE, stamp_buf = VK_NULL_HANDLE;
++    uint64_t slab_gen = 0;
+     VkBuffer buffer = VK_NULL_HANDLE;
+     VmaAllocation alloc = nullptr;
+     uint8_t* slot = nullptr;
+@@ -4347,7 +4364,9 @@
+     const uint64_t key = guest >> kStampShift;
+     const auto lg = pit->second.find(key);
+     if (lg == pit->second.end()) return 0;
+-    if (lg->second.b.shadow != p.shadow || !stamp_block_make(p, guest)) {
++    const VkBuffer eff_sh = eff_shadow_of(p);
++    const uint64_t eff_gen = (!p.shadow && eff_sh) ? wb_slab_cur_gen(p.lo, guest) : 0;
++    if (!eff_sh || (!p.shadow && !eff_gen) || lg->second.b.shadow != eff_sh || lg->second.b.slab_gen != eff_gen || !stamp_block_make(p, guest)) {
+         st_lf_back_refused++;
+         stamp_let_go_erase(p.lo, key, true);
+         return 0;
+@@ -4500,17 +4519,22 @@
+             }
+             if (!p || (p->hi - a) & 3) { fail(1); continue; }
+             const uint64_t end = std::min(a + 4096, p->hi);
+-            const uint64_t dst = cap + (uint64_t)i * 4096, src = p->shadow_address + (a - p->lo);   // (src: the diff fixes')
++            const VkBuffer eff_sh = eff_shadow_of(*p);
++            uint64_t eff_gen = 0, sl_off = 0;
++            const uint64_t pin_v = std::max(mem_rec_value, mem_rec_high);
++            const uint64_t src = p->shadow ? (p->shadow_address + (a - p->lo)) :
++                ((eff_sh && wb_slab_lookup_pin(p->lo, a, pin_v, sl_off, eff_gen)) ? (wb_slab_base_addr() + sl_off + (a & (wb_slab::kSlabSize - 1))) : 0);
++            const uint64_t dst = cap + (uint64_t)i * 4096;
+             const size_t first = late_fixes.size();
+             bool any = false;
+             uint64_t stamp_key = UINT64_MAX;
+             VkBuffer stamp_buf = VK_NULL_HANDLE;
+             while (nk < c.late_new.size() && c.late_new[nk] < i) nk++;
+             uint64_t Dp = D;   // (the GPU's progress this page's fix counts from)
+-            if (nk < c.late_new.size() && c.late_new[nk] == i && p->shadow && wb_whole_pages.get(pg) <= c.late_done &&
++            if (nk < c.late_new.size() && c.late_new[nk] == i && eff_sh && src && wb_whole_pages.get(pg) <= c.late_done &&
+                 wb_direct.get(pg) <= c.late_done) {
+                 const auto sb = stamp_blocks.find(a >> kStampShift);
+-                if (sb != stamp_blocks.end() && sb->second.pool == p->lo && sb->second.shadow == p->shadow && sb->second.since &&
++                if (sb != stamp_blocks.end() && sb->second.pool == p->lo && sb->second.shadow == eff_sh && sb->second.slab_gen == eff_gen && sb->second.since &&
+                     c.late_done + 1 >= sb->second.since && c.late_done + 1 >= sb->second.page_since[(a & kStampMask) >> kPageShift])
+                     Dp = c.late_done, merged[i] = 1;
+             }
+@@ -4540,7 +4564,7 @@
+                 if (odd || !any) { late_fixes.resize(first); fail(5); continue; }
+             }
+             if (diffed) {
+-                if (!p->shadow || !p->shadow_address) { fail(3); continue; }
++                if (!eff_sh || !src) { fail(3); continue; }
+                 if (p->shadow_sparse) {   // (a page of a block with no memory reads 0: RX_VK_SHADOW_SPARSE. Never one diffed)
+                     const uint64_t blk = (a - p->lo) / p->shadow_req.alignment;
+                     if (blk >= p->shadow_blocks.size() || !p->shadow_blocks[blk]) { fail(3); continue; }
+@@ -4552,12 +4576,12 @@
+                     fail(3);
+                     continue;
+                 }
+-                if (it->second.pool != p->lo || it->second.shadow != p->shadow) {   // (another shadow since: filled again, counts from then)
+-                    if (it->second.pool != p->lo) {   // (another pool's: its write-backs stamp it from now on, stamps_in)
++                if (it->second.pool != p->lo || it->second.shadow != eff_sh || it->second.slab_gen != eff_gen) {
++                    if (it->second.pool != p->lo) {
+                         if (--stamp_pools[it->second.pool] <= 0) stamp_pools.erase(it->second.pool);
+                         stamp_pools[p->lo]++;
+                     }
+-                    it->second.pool = p->lo, it->second.shadow = p->shadow, it->second.since = 0;
++                    it->second.pool = p->lo, it->second.shadow = eff_sh, it->second.slab_gen = eff_gen, it->second.since = 0;
+                     stamp_unfilled.push_back(it->first);
+                     fail(3);
+                     continue;
+@@ -4585,7 +4609,7 @@
+             LatePage lp;
+             lp.buffer = c.buffer, lp.alloc = c.alloc, lp.slot = (uint8_t*)c.map + (uint64_t)i * 4096, lp.nbytes = c.nbytes;
+             lp.late_value = c.late_value, lp.first = first, lp.n = late_fixes.size() - first;
+-            lp.pool = p->lo, lp.shadow = p->shadow, lp.stamp_key = stamp_key, lp.stamp_buf = stamp_buf;
++            lp.pool = p->lo, lp.shadow = eff_sh, lp.slab_gen = (!p->shadow ? eff_gen : 0), lp.stamp_key = stamp_key, lp.stamp_buf = stamp_buf;
+             pages.push_back({(uint32_t)pg, lp});
+         }
+     }
+@@ -4788,10 +4812,14 @@
+             if (lp.fix_value) continue;
+             const auto pi = imported.find(lp.pool);
+             const Pool* p = pi != imported.end() ? &pi->second : nullptr;
+-            bool ok = p && p->shadow == lp.shadow;
++            bool ok = p && eff_shadow_of(*p) == lp.shadow;
++            if (ok && !p->shadow && lp.slab_gen) {
++                uint64_t sl_off = 0;
++                ok = wb_slab_lookup_pin_gen(lp.pool, (uint64_t)pg << kPageShift, lp.slab_gen, std::max(mem_rec_value, mem_rec_high), sl_off);
++            }
+             if (ok && lp.stamp_key != UINT64_MAX) {
+                 const auto sb = stamp_blocks.find(lp.stamp_key);
+-                ok = sb != stamp_blocks.end() && sb->second.buf == lp.stamp_buf && sb->second.shadow == lp.shadow;
++                ok = sb != stamp_blocks.end() && sb->second.buf == lp.stamp_buf && sb->second.shadow == lp.shadow && sb->second.slab_gen == lp.slab_gen;
+             }
+             if (ok) { all_gone = false; continue; }
+             for (size_t k = lp.first; k < lp.first + lp.n && k < late_fixes.size(); k++) late_fixes[k].count = 0;
+@@ -4830,7 +4858,7 @@
+                     }
+                     if (!snap_pages.empty())   // (its snapshot's slot read by this recording: not given back before it is done)
+                         if (const auto sp = snap_pages.find(pg); sp != snap_pages.end()) sp->second.used = std::max(sp->second.used, mem_rec_value);
+-                    for (auto& [g, cb] : cap_bufs)   // (its buffer kept until this recording is done: it writes there)
++                    for (auto& [g, cb] : cap_bufs)
+                         if (cb.buffer == lp.buffer && cb.value == lp.cap_value) cb.last_use = std::max(cb.last_use, mem_rec_value);
+                 }
+         }
+@@ -8054,7 +8082,9 @@
+         return remember({p->buffer, off, size, 0});
+     }
+     sparse_touch(*p, off, size);
+-    const uint64_t wlo_pre = p->lo + off, whi_pre = p->lo + std::min(off + size, p->hi - p->lo);
++    const uint64_t pool_len_pre = p->hi - p->lo;
++    const uint64_t avail_pre = off < pool_len_pre ? pool_len_pre - off : 0;
++    const uint64_t wlo_pre = p->lo + off, whi_pre = wlo_pre + std::min(size, avail_pre);
+     if (written && whi_pre > wlo_pre && (whi_pre - wlo_pre) > wb_cap()) wb_mark_followed(wlo_pre, whi_pre);
+     if (p->synced_epoch != mirror_epoch) mirror_sync(*p);
+     if (written) {
+@@ -8064,7 +8094,9 @@
+         // the CPU never reads, and copying them back is most of a submit's memory sync (in Hyrule Field 68 -> 18 MB written
+         // back a frame). Learned, not a plain size cap: the CPU does read
+         // some large ones (wb_learn.h)
+-        const uint64_t wlo = p->lo + off, whi = p->lo + std::min(off + size, p->hi - p->lo);
++        const uint64_t w_pool_len = p->hi - p->lo;
++        const uint64_t w_avail = off < w_pool_len ? w_pool_len - off : 0;
++        const uint64_t wlo = p->lo + off, whi = wlo + std::min(size, w_avail);
+         static thread_local std::vector<std::pair<uint64_t, uint64_t>> keep;
+         if (!wb_leave_out(wlo, whi, keep)) writebacks.push_back({p, off, whi - p->lo});
+         else {
+@@ -8232,7 +8264,7 @@
+     set(account.retired_imports, retired_bytes);
+     set(account.retired_records, retired_pools.size() * sizeof(Pool));
+     set(account.mirrors, mirror_bytes);
+-    set(account.shadows, shadow_bytes);
++    set(account.shadows, shadow_bytes + wb_slab_held_bytes());
+     set(account.captures, cap_bytes);
+     set(account.cap_table, cap_table_chunks * kCapChunkPages * sizeof(CapEntry));
+     // (the captures' buffers are all of one kind of memory: asked of the first one kept)
+@@ -10282,7 +10314,60 @@
+     static const bool on = !getenv("RX_VK_WB_DIFF") || atoi(getenv("RX_VK_WB_DIFF")) != 0;
+     return on;
+ }
++uint32_t wb_slab_mb() {
++    static const uint32_t mb = [] {
++        const char* e = getenv("RX_VK_WB_SLAB_MB");
++        if (e && *e) { const int v = atoi(e); return (uint32_t)std::clamp(v, 0, 256); }
++        return (dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 32u : 0u;
++    }();
++    return mb;
++}
++bool wb_slab_on() { return wb_slab_mb() > 0 && !shadow_sparse_on(); }
++VkBuffer wb_slab_buf = VK_NULL_HANDLE;
++VmaAllocation wb_slab_alloc = nullptr;
++VkDeviceAddress wb_slab_addr = 0;
++uint64_t wb_slab_bytes = 0;
++bool wb_slab_failed = false;
++wb_slab::Cache wb_slab_cache(0);
++VkBuffer wb_slab_buf_handle() { return wb_slab_buf; }
++VkDeviceAddress wb_slab_base_addr() { return wb_slab_addr; }
++uint64_t wb_slab_held_bytes() { return wb_slab_bytes; }
++uint64_t wb_slab_cur_gen(uint64_t pool_lo, uint64_t guest_addr) { return wb_slab_buf ? wb_slab_cache.slot_gen(pool_lo, guest_addr) : 0; }
++bool wb_slab_lookup_pin(uint64_t pool_lo, uint64_t guest_addr, uint64_t pin_val, uint64_t& off_out, uint64_t& gen_out) {
++    return wb_slab_buf && wb_slab_cache.lookup_and_pin(pool_lo, guest_addr, pin_val, off_out, gen_out);
++}
++bool wb_slab_lookup_pin_gen(uint64_t pool_lo, uint64_t guest_addr, uint64_t expected_gen, uint64_t pin_val, uint64_t& off_out) {
++    return wb_slab_buf && wb_slab_cache.lookup_and_pin_gen(pool_lo, guest_addr, expected_gen, pin_val, off_out);
++}
++bool wb_slab_ensure() {
++    if (wb_slab_buf) return true;
++    if (wb_slab_failed || !wb_slab_on()) return false;
++    const uint64_t mb = wb_slab_mb();
++    const uint64_t bytes = mb << 20;
++    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
++    if (!create_device_buffer(bytes, usage, wb_slab_buf, wb_slab_alloc)) {
++        wb_slab_failed = true;
++        logf("vk: wb_slab: allocation of %llu MB failed, falling back", (unsigned long long)mb);
++        return false;
++    }
++    VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
++    da.buffer = wb_slab_buf;
++    wb_slab_addr = vkGetBufferDeviceAddress(dev.device, &da);
++    if (!wb_slab_addr) {
++        destroy_buffer(wb_slab_buf, wb_slab_alloc);
++        wb_slab_buf = VK_NULL_HANDLE;
++        wb_slab_alloc = nullptr;
++        wb_slab_failed = true;
++        return false;
++    }
++    wb_slab_bytes = bytes;
++    wb_slab_cache = wb_slab::Cache((uint32_t)(bytes >> wb_slab::kSlabShift));
++    logf("vk: wb_slab: active %llu MB (%u slots x 64 KB, non-sparse)", (unsigned long long)mb, wb_slab_cache.capacity());
++    return true;
++}
+ void shadow_free(Pool& p) {   // (pools_mu held: destroyed once the submissions so far are done)
++    if (wb_slab_buf) wb_slab_cache.clear_pool(p.lo);
+     if (!p.shadow) return;
+     dead_shadows.push_back({p.shadow, p.shadow_alloc, std::max(mem_rec_value, p.last_value), std::move(p.shadow_blocks), p.shadow_sparse});
+     shadow_bytes -= p.shadow_held;
+@@ -10459,6 +10544,7 @@
+ }
+ // (pools_mu held) a range of the pool (offsets) unknown to its shadow again
+ void shadow_forget(Pool& p, uint64_t at, uint64_t len) {
++    if (wb_slab_buf && len) wb_slab_cache.forget_range(p.lo, p.lo + at, len);
+     if (!p.shadow || !len) return;
+     for (uint64_t pg = at >> kPageShift; pg <= (at + len - 1) >> kPageShift; pg++) p.shadow_known[pg >> 6] &= ~(1ull << (pg & 63));
+ }
+@@ -10474,11 +10560,13 @@
+         replay.swap(shadow_written_by_replay);
+         all = shadow_written_all, shadow_written_all = false;
+     }
+-    if (all)   // (written for a long while with no write-back to read the list: nothing of guest memory is known)
++    if (all) {
++        if (wb_slab_buf) wb_slab_cache.forget_all_known();
+         for (auto& [lo, pool] : imported)
+             if (pool.shadow) std::fill(pool.shadow_known.begin(), pool.shadow_known.end(), 0ull);
++    }
+     shadow_forgotten_last.clear(), shadow_forgotten_all = all;
+-    if (!shadow_bytes) return;
++    if (!shadow_bytes && !wb_slab_buf) return;
+     // (in this order, each page counted under the first that reports it: the collection's and the replay's counts are what the
+     // captures alone would have left known)
+     const int mode = wb_cpu_words_fast_mode();
+@@ -10533,6 +10621,7 @@
+                     if (!p) continue;
+                 }
+             }
++            if (wb_slab_buf && wb_slab_cache.forget_page(p->lo, a)) known++;
+             if (!p->shadow) continue;
+             const uint64_t i = (a - p->lo) >> kPageShift;
+             uint64_t& bits = p->shadow_known[i >> 6];
+@@ -10972,6 +11061,10 @@
+                  (long long)st_sync_gpu_pages, (long long)st_sync_gpu_live, (long long)st_prot_kept.load());
+             l_cap = st_sync_cap_pages, l_live = st_sync_live_pages, l_old = st_sync_old_pages;
+             msync_pass_report();   // (RX_VK_MSYNC_PASS: how its dispatches went)
++            if (wb_slab_buf)
++                logf("vk: wb_slab (600 submits): active=%u/%u evict=%llu busy=%llu mb=%u", wb_slab_cache.active(),
++                     wb_slab_cache.capacity(), (unsigned long long)wb_slab_cache.evictions(),
++                     (unsigned long long)wb_slab_cache.misses_busy(), wb_slab_mb());
+             if (shadow_bytes || st_wbd_runs) {
+                 // (longshot) how much of the shadows holds anything: the pages they know, and the 1 MB parts with any page known,
+                 // which is what shadows made of parts would take (each is the whole pool now)
+@@ -11077,6 +11170,8 @@
+         static thread_local std::vector<VkBufferCopy> fills, odd;
+         chunks.clear(), chunk_src.clear(), chunk_stamps.clear();
+         bool filled = false;
++        static uint64_t wb_batch_counter = 0;
++        const uint64_t wb_batch_seq = ++wb_batch_counter;
+         for (size_t i = 0; i < writebacks.size();) {
+             Pool* p = writebacks[i].pool;
+             runs.clear();
+@@ -11146,8 +11241,8 @@
+             checkpoint_mark(cmd, p->lo, 'b');
+             uint64_t run_bytes = 0;
+             for (const VkBufferCopy& r : runs) run_bytes += r.size;
+-            if (diff && !p->shadow && (run_bytes >= (256u << 10) || late_shadow_wanted(p->lo))) {   // (or one the late pages' fix wants)
+-                // (a pool whose write-back is worth one, as VRAM allows; wanted stays after VRAM takes it, for shadows_check_room)
++            const bool use_slab = diff && wb_slab_on() && ((p->lo & 0xfff) == 0) && p->address && p->mirror && !p->shadow && wb_slab_ensure();
++            if (diff && !use_slab && (!wb_slab_on() || wb_slab_failed) && !p->shadow && (run_bytes >= (256u << 10) || late_shadow_wanted(p->lo))) {
+                 p->shadow_wanted = true;
+                 shadow_make(*p);
+             }
+@@ -11243,6 +11338,80 @@
+                     });
+                 }
+                 st_wbd_runs += (int64_t)runs.size(), st_wbd_bytes += (int64_t)run_bytes;
++            } else if (use_slab) {
++                VkDeviceAddress mirror_address = 0;
++                if (wb_fast_mode != wb_cpu_words_fast::kOff && p->mirror == p->cached_mirror_buf && p->cached_mirror_address) {
++                    mirror_address = p->cached_mirror_address;
++                } else {
++                    VkBufferDeviceAddressInfo mda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
++                    mda.buffer = p->mirror;
++                    mirror_address = vkGetBufferDeviceAddress(dev.device, &mda);
++                    if (wb_fast_mode != wb_cpu_words_fast::kOff) p->cached_mirror_buf = p->mirror, p->cached_mirror_address = mirror_address;
++                }
++                fills.clear(), odd.clear();
++                const uint64_t pool_n = p->hi - p->lo;
++                const bool back = late_stamps_reclaim_on() && stamp_let_go.count(p->lo);
++                const bool stamped = back || stamps_in(*p);
++                for (const VkBufferCopy& r : runs) {
++                    if ((r.dstOffset | r.size) & 3) {
++                        odd.push_back(r);
++                        wb_kind_note(WB_WHOLE, p->lo + r.dstOffset, p->lo + r.dstOffset + r.size, mem_rec_value);
++                        late_snap_whole(cmd, *p, r.dstOffset, r.size);
++                        continue;
++                    }
++                    wbd_split(r.dstOffset, r.size, [&](uint64_t at, uint64_t len, bool vecs) {
++                        while (len) {
++                            const uint64_t g = p->lo + at;
++                            const uint64_t piece = std::min<uint64_t>(len, (((g >> wb_slab::kSlabShift) + 1) << wb_slab::kSlabShift) - g);
++                            const uint64_t slab_pin_val = std::max(mem_rec_value, mem_rec_high);
++                            const wb_slab::AcquireResult acq = wb_slab_cache.acquire(p->lo, g, slab_pin_val, mem_completed, wb_batch_seq);
++                            if (acq.slot < 0) {
++                                odd.push_back({at, at, piece});
++                                wb_kind_note(WB_WHOLE, g, g + piece, mem_rec_value);
++                                late_snap_whole(cmd, *p, at, piece);
++                                at += piece, len -= piece;
++                                continue;
++                            }
++                            for (uint64_t pg = at >> kPageShift; pg <= (at + piece - 1) >> kPageShift; ++pg) {
++                                const uint64_t pg_off = pg << kPageShift;
++                                const uint64_t pg_g = p->lo + pg_off;
++                                if (wb_slab_cache.page_known(acq.slot, pg_g)) continue;
++                                wb_slab_cache.mark_page_known(acq.slot, pg_g);
++                                const uint64_t dst_off = acq.slab_offset + (pg_g & (wb_slab::kSlabSize - 1));
++                                const uint64_t flen = std::min<uint64_t>(4096, pool_n - pg_off);
++                                if (!fills.empty() && fills.back().srcOffset + fills.back().size == pg_off &&
++                                    fills.back().dstOffset + fills.back().size == dst_off)
++                                    fills.back().size += flen;
++                                else
++                                    fills.push_back({pg_off, dst_off, flen});
++                                st_wbd_fill_pages++;
++                            }
++                            uint64_t st = 0;
++                            if (stamped) {
++                                st = stamp_address(*p, g, true);
++                                if (!st && back) st = stamp_come_back(*p, g);
++                            }
++                            const uint64_t saddr = wb_slab_addr + acq.slab_offset + (g & (wb_slab::kSlabSize - 1));
++                            wb_kind_note(WB_DIFF, g, g + piece, mem_rec_value);
++                            chunks.push_back({mirror_address + at, saddr, p->address + at,
++                                              (uint32_t)(piece / (vecs ? 16 : 4)), (vecs ? 1u : 0u) | (st ? 2u : 0u)});
++                            chunk_src.push_back({p, at, piece});
++                            chunk_stamps.push_back(st);
++                            any_stamps |= st != 0;
++                            at += piece, len -= piece;
++                        }
++                    });
++                }
++                if (!fills.empty()) {
++                    vkCmdCopyBuffer(cmd, p->buffer, wb_slab_buf, (uint32_t)fills.size(), fills.data());
++                    filled = true;
++                }
++                if (!odd.empty()) {
++                    if (!fills.empty()) transfer_barrier(cmd);
++                    vkCmdCopyBuffer(cmd, p->mirror, p->buffer, (uint32_t)odd.size(), odd.data());
++                    for (const VkBufferCopy& r : odd) wb_slab_cache.forget_range(p->lo, p->lo + r.dstOffset, r.size);
++                }
++                st_wbd_runs += (int64_t)runs.size(), st_wbd_bytes += (int64_t)run_bytes;
+             } else {
+                 vkCmdCopyBuffer(cmd, p->mirror, p->buffer, (uint32_t)runs.size(), runs.data());
+                 for (const VkBufferCopy& r : runs) {
+--- a/vk_draw.cpp
++++ b/vk_draw.cpp
+@@ -8624,7 +8624,18 @@
+         }
+         {
+             FINE_SCOPE(FT_PUSHCALL);
+-            vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
++            const bool is_compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
++            const DescTemplate* dt = cmd_fast_on() ? desc_template_for(p) : nullptr;
++            const VkDescriptorUpdateTemplate push_tpl = dt ? dt->push_tpl[is_compute] : VK_NULL_HANDLE;
++            if (push_tpl && dt->data_bytes) {
++                wr.tpl_data.resize(dt->data_bytes);
++                pack_template_data(wr, wr.tpl_data.data());
++                rec::g_template_bytes = dt->data_bytes;
++                vkCmdPushDescriptorSetWithTemplateKHR(cmd, push_tpl, p.layout, 0, wr.tpl_data.data());
++                rec::g_template_bytes = 0;
++            } else {
++                vkCmdPushDescriptorSetKHR(cmd, bp, p.layout, 0, (uint32_t)wr.writes.size(), wr.writes.data());
++            }
+         }
+         ps.cmd = cmd, ps.layout = p.layout, ps.n = wr.writes.size();
+         pushed_words_store(ps, wr.writes);
